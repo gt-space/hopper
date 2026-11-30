@@ -69,13 +69,13 @@ thrust_cut = alt <= P.cutoff_alt && x(6) > 0;
 L = sensor_layout();
 
 %takes in measured ranges
-ranges = meas(L.LIDAR);
-%sets median to inf if all lidars are out of range
-td.lidar_median = Inf;
-%if anything useable then use just those measurements to calc range
-%this check is so hovering out of range is not detected as landing
-if any(ranges == 0)
-    td.lidar_median = median(ranges(ranges ~= 0));
+ranges = meas(L.LIDAR(:));
+usable = valid(L.S_LIDAR(:)) & isfinite(ranges) & (ranges > 0);
+
+if any(usable)
+    td.lidar_median = median(ranges(usable));
+else
+    td.lidar_median = P.S.lidar.r_max + 1;
 end
 
 f_now = norm(in.f_b);
