@@ -71,7 +71,7 @@
   },
   "engine": {
     "mixture_ratio": 1.25,
-    "throat_area_in2": 1.2330821851174643,
+    "throat_area_in2": 1.0568,
     "exit_area_in2": 3.095,
     "nominal_chamber_pressure_psia": 300.0,
     "cstar_efficiency": {

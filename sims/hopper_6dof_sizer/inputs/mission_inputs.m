@@ -18,6 +18,7 @@ IN.const.FS_struct = 2;             % structural factor of safety
 IN.mission.target_altitude = 51;    % m          [req] minimum peak altitude
 IN.mission.hover_time_55m = 2;      % s
 IN.mission.three_sec_check = false; % true: hold 3 s on the pad before ascent (ThreeSecTrajectory2)
+IN.mission.filter_warmup_time = 5;  % s, open-loop hold when a navigation filter is enabled
 % Landing limits follow the GNC PDR (slide 107): radius < 1 m, normal
 % velocity < 1.5 m/s, lateral velocity < 0.5 m/s, touchdown tilt < 2 deg.
 IN.mission.max_ascent_vel = 10;     % m/s        [req]
@@ -104,6 +105,8 @@ IN.throttle_valve.mass = 2.3;       % kg
 %  LANDING LEGS
 IN.legs.material = 'Al6061';
 IN.legs.tip_factor = 2;             % non-symmetric landing factor
+IN.legs.friction_v0 = 0.1;          % m/s: foot friction is mu N v / (|v| + v0) (Ground_Contact),
+                                    % viscous below v0 so the 1 ms step resolves it at rest
 
 % WIND DEFAULTS
 IN.wind.mode = 2;
