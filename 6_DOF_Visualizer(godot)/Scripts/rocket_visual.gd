@@ -1,8 +1,16 @@
 ## Visual overlays attached to the supplied rocket mesh.
-## Includes a visual-only RCS thruster demonstration.
+## VIS-03: “A demonstrative effect is labeled as a demo and excluded from the live operator view.”
 extends Node3D
 
 const TelemetrySchema = preload("res://Scripts/telemetry_schema.gd")
+const AttitudeTransform = preload("res://Scripts/attitude_transform.gd")
+const DISPLAY_SCALE := 2.0
+const BODY_VECTORS := {
+	"act_force": [TelemetrySchema.Column.ACT_FORCE_X, 15000.0, Color("fd9872")],
+	"act_moment": [TelemetrySchema.Column.ACT_MOMENT_X, 1000.0, Color("f7b565")],
+	"wind_force": [TelemetrySchema.Column.WIND_FORCE_X, 1500.0, Color("a8d4fa")],
+	"wind_moment": [TelemetrySchema.Column.WIND_MOMENT_X, 250.0, Color("a9a1fa")],
+}
 
 var cg_marker: MeshInstance3D
 var cp_marker: MeshInstance3D
@@ -11,79 +19,88 @@ var velocity_arrow: MeshInstance3D
 var fuel: MeshInstance3D
 var oxidizer: MeshInstance3D
 var vector_enabled := {"thrust": true, "velocity": true}
+var _has_thrust := false
+var _has_velocity := false
+var _body_arrows: Dictionary = {}
+var _body_available: Dictionary = {}
+var _demo_enabled := false
 
 # Visual-only RCS system.
 var rcs_thrusters: Array[Dictionary] = []
 
 func _ready() -> void:
+	scale = Vector3.ONE * DISPLAY_SCALE
 	cg_marker = _sphere(Color("56e0ff"), 0.07)
 	cp_marker = _sphere(Color("ffcf5c"), 0.06)
 	thrust_arrow = _cylinder(Color("ff7b38"), 0.035)
 	velocity_arrow = _cylinder(Color("57e389"), 0.025)
 	fuel = _tank(Color("36a8ffff"), -0.30)
 	oxidizer = _tank(Color("70e090ff"), 0.28)
+	for key in BODY_VECTORS:
+		_body_arrows[key] = _cylinder(BODY_VECTORS[key][2], 0.026)
+		_body_arrows[key].hide()
+		vector_enabled[key] = true
 
 	_build_rcs_visuals()
+	set_demo_enabled(false)
 
 
 func update_telemetry(row: PackedFloat64Array, initial_fuel: float, initial_ox: float) -> void:
 	if row.is_empty():
 		return
 
-	# The source mesh's long axis is local +Y, so CG/CP are placed along that axis.
-	cg_marker.position = Vector3(
-		row[TelemetrySchema.Column.CG_Y],
-		row[TelemetrySchema.Column.CG_X],
-		-row[TelemetrySchema.Column.CG_Z]
+	# CG coordinates are in body-frame meters, independent of the mesh settings.
+	_move_body_marker(cg_marker, row, TelemetrySchema.Column.CG_X)
+	_move_body_marker(cp_marker, row, TelemetrySchema.Column.CP_X)
+
+	var thrust := row[TelemetrySchema.Column.THRUST]
+	_has_thrust = is_finite(thrust) and thrust != 0.0
+	if _has_thrust:
+		_set_arrow(thrust_arrow, Vector3(0, -0.95, 0), Vector3.UP * signf(thrust), clampf(absf(thrust) / 15000.0, 0.10, 2.2))
+
+	var world_velocity := AttitudeTransform.NED_TO_GODOT * Vector3(
+		row[TelemetrySchema.Column.VN], row[TelemetrySchema.Column.VE], row[TelemetrySchema.Column.VD]
 	)
+	_has_velocity = TelemetrySchema.has_group(row, TelemetrySchema.Column.VN, 3) and _valid_vector(world_velocity)
+	if _has_velocity:
+		var rocket_node := get_parent() as Node3D
+		var velocity := rocket_node.global_transform.basis.transposed() * world_velocity
+		_set_arrow(velocity_arrow, Vector3.ZERO, velocity, clampf(world_velocity.length() / 120.0, 0.08, 1.8))
+	for key in BODY_VECTORS:
+		var first: int = BODY_VECTORS[key][0]
+		var direction := _body_vector(row, first)
+		_body_available[key] = _valid_vector(direction)
+		if _body_available[key]:
+			_set_arrow(_body_arrows[key], Vector3.ZERO, direction, clampf(direction.length() / float(BODY_VECTORS[key][1]), 0.08, 2.2))
+	_refresh_vector_visibility()
 
-	cp_marker.position = Vector3(0.0, 0.75, 0.0)
+	_set_fill(fuel, row[TelemetrySchema.Column.FUEL_FILL_PCT], row[TelemetrySchema.Column.FUEL_MASS], initial_fuel, -0.30)
+	_set_fill(oxidizer, row[TelemetrySchema.Column.OX_FILL_PCT], row[TelemetrySchema.Column.OX_MASS], initial_ox, 0.28)
 
-	if vector_enabled["thrust"]:
-		_set_arrow(
-			thrust_arrow,
-			Vector3(0, -0.95, 0),
-			Vector3.UP,
-			clampf(row[TelemetrySchema.Column.THRUST] / 15000.0, 0.10, 2.2)
-		)
-	else:
-		thrust_arrow.visible = false
+	if _demo_enabled:
+		_update_rcs(row)
 
-	var world_velocity := Vector3(
-		row[TelemetrySchema.Column.VE],
-		-row[TelemetrySchema.Column.VD],
-		-row[TelemetrySchema.Column.VN]
-	)
+func _valid_vector(direction: Vector3) -> bool:
+	var squared := direction.length_squared()
+	return direction.is_finite() and is_finite(squared) and squared > 0.00001
 
-	var rocket_node := get_parent() as Node3D
-	var velocity := rocket_node.global_transform.basis.inverse() * world_velocity
+func _body_vector(row: PackedFloat64Array, first: int) -> Vector3:
+	if not TelemetrySchema.has_group(row, first, 3):
+		return Vector3.INF
+	return AttitudeTransform.BODY_FROM_MODEL.transposed() * Vector3(row[first], row[first + 1], row[first + 2])
 
-	if vector_enabled["velocity"]:
-		_set_arrow(
-			velocity_arrow,
-			Vector3.ZERO,
-			velocity,
-			clampf(world_velocity.length() / 120.0, 0.08, 1.8)
-		)
-	else:
-		velocity_arrow.visible = false
+func _move_body_marker(marker: MeshInstance3D, row: PackedFloat64Array, first: int) -> void:
+	var body_position := _body_vector(row, first)
+	marker.visible = body_position.is_finite()
+	if marker.visible:
+		marker.position = body_position / DISPLAY_SCALE
 
-	_set_fill(
-		fuel,
-		row[TelemetrySchema.Column.FUEL_MASS],
-		initial_fuel,
-		-0.30
-	)
-
-	_set_fill(
-		oxidizer,
-		row[TelemetrySchema.Column.OX_MASS],
-		initial_ox,
-		0.28
-	)
-
-	# Visual-only RCS animation.
-	_update_rcs(row)
+func set_demo_enabled(enabled: bool) -> void:
+	for thruster in rcs_thrusters:
+		thruster["root"].visible = enabled
+		if not enabled:
+			thruster["plume"].hide()
+	_demo_enabled = enabled
 
 
 func _build_rcs_visuals() -> void:
@@ -299,11 +316,6 @@ func _set_arrow(
 	direction: Vector3,
 	length: float
 ) -> void:
-	if direction.length_squared() < 0.00001:
-		node.visible = false
-		return
-
-	node.visible = true
 	node.position = start + direction.normalized() * length * 0.5
 	node.quaternion = Quaternion(Vector3.UP, direction.normalized())
 	node.scale = Vector3.ONE
@@ -312,16 +324,19 @@ func _set_arrow(
 
 func _set_fill(
 	node: MeshInstance3D,
+	fill_percent: float,
 	mass: float,
 	full_mass: float,
 	local_y: float
 ) -> void:
-	var fraction := clampf(
-		mass / maxf(full_mass, 0.001),
-		0.02,
-		1.0
-	)
-
+	var fraction := NAN
+	if is_finite(fill_percent):
+		fraction = clampf(fill_percent / 100.0, 0.0, 1.0)
+	elif is_finite(mass) and full_mass > 0.0:
+		fraction = clampf(mass / full_mass, 0.0, 1.0)
+	node.visible = is_finite(fraction) and fraction > 0.0
+	if not node.visible:
+		return
 	node.scale.y = fraction
 	node.position.y = local_y - 0.375 * (1.0 - fraction)
 
@@ -329,20 +344,22 @@ func _set_fill(
 func set_vector_enabled(kind: String, enabled: bool) -> void:
 	if vector_enabled.has(kind):
 		vector_enabled[kind] = enabled
+		_refresh_vector_visibility()
 
+func _refresh_vector_visibility() -> void:
+	thrust_arrow.visible = vector_enabled["thrust"] and _has_thrust
+	velocity_arrow.visible = vector_enabled["velocity"] and _has_velocity
+	for key in _body_arrows:
+		_body_arrows[key].visible = vector_enabled[key] and _body_available.get(key, false)
 
-func set_overlay_palette(palette_name: String) -> void:
-	set_overlay_colors(_palette_colors(palette_name))
 
 func set_overlay_colors(colors: Dictionary) -> void:
-	var propellant_color: Color = colors.get("propellant", colors.get("fuel", Color("36a8ff")))
-
 	_set_overlay_color(cg_marker, colors["cg"])
 	_set_overlay_color(cp_marker, colors["cp"])
 	_set_overlay_color(thrust_arrow, colors["thrust"])
 	_set_overlay_color(velocity_arrow, colors["velocity"])
-	_set_overlay_color(fuel, propellant_color)
-	_set_overlay_color(oxidizer, propellant_color)
+	_set_overlay_color(fuel, colors["propellant"])
+	_set_overlay_color(oxidizer, colors["oxidizer"])
 
 	# Keep the RCS exhaust consistent with the overlay palette.
 	var rcs_color: Color = colors["rcs"]
@@ -350,42 +367,6 @@ func set_overlay_colors(colors: Dictionary) -> void:
 	for thruster in rcs_thrusters:
 		var plume: MeshInstance3D = thruster["plume"]
 		_set_overlay_color(plume, rcs_color)
-
-
-func _palette_colors(palette_name: String) -> Dictionary:
-	match palette_name:
-		"high_contrast":
-			return {
-				"cg": Color("00e5ff"),
-				"cp": Color("ffe600"),
-				"thrust": Color("ff6b00"),
-				"velocity": Color("65ff7a"),
-				"fuel": Color("2d9cff"),
-				"oxidizer": Color("65ff7a"),
-				"rcs": Color("66eaff")
-			}
-
-		"monochrome":
-			return {
-				"cg": Color("e8eef2"),
-				"cp": Color("d0d8de"),
-				"thrust": Color("ffffff"),
-				"velocity": Color("b9c8d1"),
-				"fuel": Color("a8b8c2"),
-				"oxidizer": Color("c7d3da"),
-				"rcs": Color("e8eef2")
-			}
-
-		_:
-			return {
-				"cg": Color("56e0ff"),
-				"cp": Color("ffcf5c"),
-				"thrust": Color("ff7b38"),
-				"velocity": Color("57e389"),
-				"fuel": Color("36a8ff"),
-				"oxidizer": Color("70e090"),
-				"rcs": Color("66d9ff")
-			}
 
 
 func _set_overlay_color(node: MeshInstance3D, color: Color) -> void:

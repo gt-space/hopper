@@ -2,6 +2,7 @@
 extends RefCounted
 
 const TelemetrySchema = preload("res://Scripts/telemetry_schema.gd")
+const Plot = preload("res://Scripts/telemetry_plot.gd")
 const PAGE_WIDTH := 792.0
 const PAGE_HEIGHT := 612.0
 const PAGE_MARGIN := 36.0
@@ -11,23 +12,22 @@ const GRAPH_PLOT := Rect2i(130, 70, 1015, 450)
 const GRAPH_TICK_COUNT := 8
 
 static func export_report(path: String, data_source: Node) -> bool:
-	if data_source == null or data_source.rows.is_empty():
+	if data_source == null or data_source.samples().is_empty():
 		return false
+	var rows: Array[PackedFloat64Array] = data_source.samples()
 	var pages: Array[Dictionary] = []
 	for column in range(1, TelemetrySchema.COLUMN_COUNT):
-		pages.append(_render_graph_page(data_source.rows, column))
-	return _write_pdf(path, pages)
+		var limits: Vector2 = data_source.value_range(column)
+		if limits.is_finite():
+			pages.append(_render_graph_page(rows, column, limits))
+	return not pages.is_empty() and _write_pdf(path, pages)
 
-static func _render_graph_page(rows: Array[PackedFloat64Array], column: int) -> Dictionary:
+static func _render_graph_page(rows: Array[PackedFloat64Array], column: int, limits: Vector2) -> Dictionary:
 	var image := Image.create(GRAPH_WIDTH, GRAPH_HEIGHT, false, Image.FORMAT_RGB8)
 	image.fill(Color("101b25"))
 	_draw_rect(image, GRAPH_PLOT, Color("355166"))
-	var low := INF
-	var high := -INF
-	for row in rows:
-		low = minf(low, row[column])
-		high = maxf(high, row[column])
-	var span := maxf(high - low, 0.0001)
+	var start_time := rows[0][TelemetrySchema.Column.TIME]
+	var end_time := rows[-1][TelemetrySchema.Column.TIME]
 	for division in range(1, GRAPH_TICK_COUNT):
 		var y := GRAPH_PLOT.position.y + roundi(float(GRAPH_PLOT.size.y) * float(division) / GRAPH_TICK_COUNT)
 		_draw_line(image, Vector2i(GRAPH_PLOT.position.x, y), Vector2i(GRAPH_PLOT.end.x, y), Color("223848"))
@@ -35,24 +35,28 @@ static func _render_graph_page(rows: Array[PackedFloat64Array], column: int) -> 
 		_draw_line(image, Vector2i(x, GRAPH_PLOT.position.y), Vector2i(x, GRAPH_PLOT.end.y), Color("223848"))
 	var previous := Vector2i.ZERO
 	var has_previous := false
-	var stride := maxi(1, ceili(float(rows.size()) / float(GRAPH_PLOT.size.x)))
-	for index in range(0, rows.size(), stride):
-		var x := GRAPH_PLOT.position.x + roundi(float(GRAPH_PLOT.size.x) * float(index) / float(rows.size() - 1))
-		var y := GRAPH_PLOT.end.y - roundi(float(GRAPH_PLOT.size.y) * float(rows[index][column] - low) / span)
+	for index in Plot.sample_indices(rows, column, GRAPH_PLOT.size.x):
+		if index < 0:
+			has_previous = false
+			continue
+		var x := GRAPH_PLOT.position.x + roundi(GRAPH_PLOT.size.x * Plot.time_fraction(rows[index][TelemetrySchema.Column.TIME], start_time, end_time))
+		var y := GRAPH_PLOT.end.y - roundi(GRAPH_PLOT.size.y * Plot.value_fraction(rows[index][column], limits))
 		var point := Vector2i(x, y)
 		if has_previous:
 			_draw_line(image, previous, point, Color("58d6ff"))
+		else:
+			_draw_line(image, point - Vector2i(2, 0), point + Vector2i(2, 0), Color("58d6ff"))
 		previous = point
 		has_previous = true
 	return {
 		"title": TelemetrySchema.display_name_with_unit(column),
 		"image": image,
 		"graph": {
-			"low": low,
-			"high": high,
+			"low": limits.x,
+			"high": limits.y,
 			"unit": TelemetrySchema.unit(column),
-			"start_time": rows[0][TelemetrySchema.Column.TIME],
-			"end_time": rows[-1][TelemetrySchema.Column.TIME]
+			"start_time": start_time,
+			"end_time": end_time,
 		}
 	}
 
@@ -103,27 +107,27 @@ static func _write_pdf(path: String, pages: Array[Dictionary]) -> bool:
 		var content_object := page_object + 1
 		var image_object := page_object + 2
 		var image: Image = pages[page_index]["image"]
-		var image_bytes := image.get_data()
+		var image_bytes := image.get_data().compress(FileAccess.COMPRESSION_DEFLATE)
 		var content := _page_content(pages[page_index], image.get_width(), image.get_height())
 		var page_body := "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.0f %.0f] /Resources << /Font << /F1 3 0 R >> /XObject << /Im0 %d 0 R >> >> /Contents %d 0 R >>" % [PAGE_WIDTH, PAGE_HEIGHT, image_object, content_object]
 		_write_object(output, offsets, page_object, _text_bytes(page_body))
 		_write_stream_object(output, offsets, content_object, _text_bytes(content), "")
-		_write_stream_object(output, offsets, image_object, image_bytes, "/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8" % [image.get_width(), image.get_height()])
+		_write_stream_object(output, offsets, image_object, image_bytes, "/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode" % [image.get_width(), image.get_height()])
 	var xref_offset := output.size()
 	_append_text(output, "xref\n0 %d\n0000000000 65535 f \n" % (object_count + 1))
 	for object_id in range(1, object_count + 1):
 		_append_text(output, "%010d 00000 n \n" % offsets[object_id])
 	_append_text(output, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%EOF\n" % [object_count + 1, xref_offset])
 	file.store_buffer(output)
-	file.close()
-	return true
+	file.flush()
+	return file.get_error() == OK
 
 static func _page_content(page: Dictionary, image_width: int, image_height: int) -> String:
 	var scale := minf((PAGE_WIDTH - PAGE_MARGIN * 2.0) / image_width, (PAGE_HEIGHT - 110.0) / image_height)
 	var width := float(image_width) * scale
 	var height := float(image_height) * scale
 	var x := (PAGE_WIDTH - width) * 0.5
-	var y := 42.0
+	var y := (PAGE_HEIGHT - height) * 0.5
 	var content := "q\n%.3f 0 0 %.3f %.3f %.3f cm\n/Im0 Do\nQ\n" % [width, height, x, y]
 	content += _graph_label_content(page, x, y, scale, image_height)
 	return content
@@ -140,14 +144,17 @@ static func _graph_label_content(page: Dictionary, image_x: float, image_y: floa
 		var ratio := float(division) / GRAPH_TICK_COUNT
 		var value := lerpf(high, low, ratio)
 		var y_position := GRAPH_PLOT.position.y + GRAPH_PLOT.size.y * ratio + 3.0
-		var label := _format_value(value)
+		var label := Plot.format_value(value)
 		if not value_unit.is_empty():
 			label += " " + value_unit
 		if division == 0:
 			label = "max " + label
 		elif division == GRAPH_TICK_COUNT:
 			label = "min " + label
-		content += _pdf_label(label, _image_point(image_x, image_y, scale, image_height, Vector2(14.0, y_position)), 6.6, Color("9eb2c1"))
+		if low != high or division == 0 or division == GRAPH_TICK_COUNT:
+			content += _pdf_label(label, _image_point(image_x, image_y, scale, image_height, Vector2(14.0, y_position)), 6.6, Color("9eb2c1"))
+		if start_time == end_time and division != GRAPH_TICK_COUNT / 2.0:
+			continue
 		var time := lerpf(start_time, end_time, ratio)
 		var time_label := "%.2f s" % time
 		var x_position := GRAPH_PLOT.position.x + GRAPH_PLOT.size.x * ratio - float(time_label.length()) * 2.4
@@ -160,14 +167,6 @@ static func _image_point(image_x: float, image_y: float, scale: float, image_hei
 
 static func _pdf_label(text: String, position: Vector2, font_size: float, color: Color) -> String:
 	return "%.3f %.3f %.3f rg\nBT /F1 %.2f Tf %.2f %.2f Td (%s) Tj ET\n" % [color.r, color.g, color.b, font_size, position.x, position.y, _pdf_text(text)]
-
-static func _format_value(value: float) -> String:
-	var magnitude := absf(value)
-	if magnitude >= 10000.0 or (magnitude > 0.0 and magnitude < 0.01):
-		return "%.2e" % value
-	if magnitude >= 100.0:
-		return "%.1f" % value
-	return "%.3f" % value
 
 static func _write_object(output: PackedByteArray, offsets: PackedInt64Array, object_id: int, body: PackedByteArray) -> void:
 	offsets[object_id] = output.size()

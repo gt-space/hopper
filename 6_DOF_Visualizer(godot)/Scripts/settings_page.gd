@@ -3,19 +3,28 @@ extends Control
 
 signal back_requested
 
-var presentation: Node
-var _backdrop: ColorRect
-var _appearance_page: ScrollContainer
-var _status: Label
+const Settings = preload("res://Scripts/presentation_settings.gd")
+const LiveConnectionSettings = preload("res://Scripts/live_connection_settings.gd")
 
-func configure(presentation_settings: Node) -> void:
+var presentation: Settings
+var _backdrop: ColorRect
+var _status: Label
+var _sections: Dictionary = {}
+var _category_buttons: Dictionary = {}
+var _initial_category: StringName = &"appearance"
+var _back_caption := "‹  MAIN MENU"
+
+func configure(presentation_settings: Settings, category: StringName = &"appearance", back_caption: String = "‹  MAIN MENU") -> void:
 	presentation = presentation_settings
+	_initial_category = category
+	_back_caption = back_caption
 
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_build()
 	if presentation != null:
 		presentation.changed.connect(_apply_presentation)
+		presentation.save_completed.connect(_show_save_status)
 		_apply_presentation(presentation.snapshot())
 
 func _build() -> void:
@@ -37,7 +46,7 @@ func _build() -> void:
 	var header := HBoxContainer.new()
 	content.add_child(header)
 	var back := Button.new()
-	back.text = "‹  MAIN MENU"
+	back.text = _back_caption
 	back.custom_minimum_size = Vector2(144, 42)
 	back.pressed.connect(func(): back_requested.emit())
 	header.add_child(back)
@@ -51,7 +60,7 @@ func _build() -> void:
 	spacer.custom_minimum_size.x = 144
 	header.add_child(spacer)
 	var subtitle := Label.new()
-	subtitle.text = "Customize the visualizer presentation.  Vehicle-specific values belong in Vehicle Selector."
+	subtitle.text = "Customize the visualizer and its live connection. Vehicle-specific values belong in Vehicle Selector."
 	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	subtitle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	content.add_child(subtitle)
@@ -63,17 +72,32 @@ func _build() -> void:
 	categories.custom_minimum_size.x = 190
 	categories.add_theme_constant_override("separation", 8)
 	body.add_child(categories)
-	_add_category(categories, "APPEARANCE", true, "Colors for the UI and visual overlays.")
-	_add_category(categories, "DISPLAY DEFAULTS", false, "Default displayed layers will be added after the v1 display plan is finalized.")
-	_add_category(categories, "DEFAULT LOCATION", false, "Persistent terrain location will be added after the location workflow is finalized.")
-	_add_category(categories, "CONSTANTS", false, "Non-vehicle numerical constants will be added with the technical specification.")
-	_appearance_page = ScrollContainer.new()
-	_appearance_page.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_appearance_page.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	body.add_child(_appearance_page)
-	var appearance_panel := PanelContainer.new()
-	appearance_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_appearance_page.add_child(appearance_panel)
+	_add_category(categories, "APPEARANCE", "Colors for the UI and visual overlays.", &"appearance")
+	_add_category(categories, "LIVE CONNECTION", "UDP interface, port, stale threshold, and archive directory.", &"live")
+	_add_category(categories, "DISPLAY DEFAULTS", "Default displayed layers will be added after the v1 display plan is finalized.")
+	_add_category(categories, "DEFAULT LOCATION", "Persistent terrain location will be added after the location workflow is finalized.")
+	_add_category(categories, "CONSTANTS", "Non-vehicle numerical constants will be added with the technical specification.")
+	var appearance_panel := _add_section(body, &"appearance")
+	_build_appearance(appearance_panel)
+	var live_panel := _add_section(body, &"live")
+	var live_form := LiveConnectionSettings.new()
+	live_form.name = "LiveConnectionForm"
+	live_form.configure(presentation)
+	live_panel.add_child(live_form)
+	_select_category(_initial_category)
+
+func _add_section(parent: Container, category: StringName) -> PanelContainer:
+	var page := ScrollContainer.new()
+	page.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	page.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	parent.add_child(page)
+	_sections[category] = page
+	var panel := PanelContainer.new()
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	page.add_child(panel)
+	return panel
+
+func _build_appearance(appearance_panel: PanelContainer) -> void:
 	var appearance := VBoxContainer.new()
 	appearance.add_theme_constant_override("separation", 12)
 	appearance_panel.add_child(appearance)
@@ -87,19 +111,28 @@ func _build() -> void:
 	appearance.add_child(help)
 	_add_color_group(appearance, "Interface", [["UI base", "ui_base"], ["UI highlight", "ui_highlight"]])
 	_add_color_group(appearance, "Flight geometry", [["Trajectory", "trace"], ["Reference trajectory", "reference"], ["Ground projection", "projection"], ["Landing aids", "landing"], ["Uncertainty", "uncertainty"]])
-	_add_color_group(appearance, "Vehicle overlays", [["Center of gravity", "cg"], ["Center of pressure", "cp"], ["Thrust", "thrust"], ["Velocity", "velocity"], ["Propellant", "propellant"], ["RCS", "rcs"]])
+	_add_color_group(appearance, "Vehicle overlays", [["Center of gravity", "cg"], ["Center of pressure", "cp"], ["Thrust", "thrust"], ["Velocity", "velocity"], ["Fuel", "propellant"], ["Oxidizer", "oxidizer"], ["RCS", "rcs"]])
 	_status = Label.new()
 	_status.text = "Changes are saved automatically."
 	_status.add_theme_color_override("font_color", Color("a9c7d9"))
 	appearance.add_child(_status)
 
-func _add_category(parent: Container, text: String, enabled: bool, tooltip: String) -> void:
+func _add_category(parent: Container, text: String, tooltip: String, category: StringName = &"") -> void:
 	var button := Button.new()
 	button.text = text
 	button.custom_minimum_size = Vector2(180, 42)
-	button.disabled = not enabled
+	button.disabled = category.is_empty()
 	button.tooltip_text = tooltip
 	parent.add_child(button)
+	if not button.disabled:
+		button.toggle_mode = true
+		button.pressed.connect(_select_category.bind(category))
+		_category_buttons[category] = button
+
+func _select_category(category: StringName) -> void:
+	for key in _sections:
+		_sections[key].visible = key == category
+		_category_buttons[key].set_pressed_no_signal(key == category)
 
 func _add_color_group(parent: Container, title: String, definitions: Array) -> void:
 	var section := VBoxContainer.new()
@@ -121,6 +154,7 @@ func _add_color_group(parent: Container, title: String, definitions: Array) -> v
 		grid.add_child(label)
 		var picker := ColorPickerButton.new()
 		picker.custom_minimum_size = Vector2(132, 30)
+		picker.edit_alpha = false
 		picker.color = presentation.colors[definition[1]] if presentation != null else Color.WHITE
 		picker.color_changed.connect(func(color: Color):
 			if presentation != null:
@@ -132,3 +166,6 @@ func _apply_presentation(colors: Dictionary) -> void:
 	_backdrop.color = (colors["ui_base"] as Color).darkened(0.68)
 	if presentation != null:
 		presentation.apply_controls(self)
+
+func _show_save_status(success: bool) -> void:
+	_status.text = "Changes saved." if success else "Changes apply for this session. Settings could not be saved."

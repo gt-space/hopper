@@ -2,32 +2,11 @@
 extends Control
 
 signal back_requested
-signal vehicle_selected(profile: Dictionary)
 
-class StarfieldBackdrop extends Control:
-	func _ready() -> void:
-		mouse_filter = Control.MOUSE_FILTER_IGNORE
-		resized.connect(queue_redraw)
-		queue_redraw()
-
-	func _draw() -> void:
-		draw_rect(Rect2(Vector2.ZERO, size), Color("020714"))
-		for index in 180:
-			var seed := float(index) * 1.618
-			var position := Vector2(_random(seed) * size.x, _random(seed + 23.0) * size.y)
-			var brightness := 0.28 + _random(seed + 47.0) * 0.62
-			var radius := 0.55 + _random(seed + 71.0) * 1.35
-			var tint := Color("a9dcff") if _random(seed + 97.0) > 0.16 else Color("c5a8ff")
-			tint.a = brightness
-			draw_circle(position, radius, tint)
-			if radius > 1.55:
-				var flare := tint
-				flare.a *= 0.32
-				draw_line(position - Vector2(radius * 2.4, 0.0), position + Vector2(radius * 2.4, 0.0), flare, 0.6)
-				draw_line(position - Vector2(0.0, radius * 2.4), position + Vector2(0.0, radius * 2.4), flare, 0.6)
-
-	func _random(seed: float) -> float:
-		return fposmod(sin(seed * 12.9898 + 78.233) * 43758.5453, 1.0)
+const VehicleGeometry = preload("res://Scripts/vehicle_geometry.gd")
+const VehicleProfiles = preload("res://Scripts/vehicle_profile_store.gd")
+const Starfield = preload("res://Scripts/starfield.gd")
+const PREVIEW_HEIGHT := 8.0
 
 var vehicle_store: Node
 var presentation: Node
@@ -36,8 +15,12 @@ var _preview_viewport: SubViewport
 var _preview_container: SubViewportContainer
 var _preview_model: Node3D
 var _preview_side_models: Array[Node3D] = []
+var _form_margin: MarginContainer
+var _form_sections: GridContainer
 var _profile_name: Label
 var _carousel_caption: Label
+var _previous_button: Button
+var _next_button: Button
 var _selection_button: Button
 var _save_button: Button
 var _status: Label
@@ -54,12 +37,14 @@ func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_build()
 	if vehicle_store != null:
-		vehicle_store.profiles_changed.connect(_profiles_changed)
-		vehicle_store.selected_profile_changed.connect(func(_profile: Dictionary): _profiles_changed())
-		_focus_selected_profile()
+		_focus_profile(vehicle_store.selected_id)
+		if not vehicle_store.load_warning.is_empty():
+			_status.text = vehicle_store.load_warning
 	if presentation != null:
 		presentation.changed.connect(_apply_presentation)
 		_apply_presentation(presentation.snapshot())
+	resized.connect(_layout_form)
+	_layout_form()
 
 func _process(delta: float) -> void:
 	if is_instance_valid(_preview_model):
@@ -107,31 +92,29 @@ func _build() -> void:
 	carousel_panel.custom_minimum_size = Vector2(0, 260)
 	carousel_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	carousel_panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	carousel_panel.size_flags_stretch_ratio = 1.5
 	stack.add_child(carousel_panel)
 	var carousel := VBoxContainer.new()
 	carousel.add_theme_constant_override("separation", 8)
 	carousel_panel.add_child(carousel)
-	var carousel_heading := Label.new()
-	carousel_heading.text = "VEHICLE CAROUSEL"
-	carousel_heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	carousel_heading.add_theme_font_size_override("font_size", 15)
-	carousel.add_child(carousel_heading)
+	_profile_name = Label.new()
+	_profile_name.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_profile_name.add_theme_font_size_override("font_size", 20)
+	_profile_name.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	carousel.add_child(_profile_name)
 	var preview_stack := Control.new()
-	preview_stack.custom_minimum_size = Vector2(640, 180)
+	preview_stack.custom_minimum_size.y = 180
 	preview_stack.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	preview_stack.clip_contents = true
 	carousel.add_child(preview_stack)
-	var starfield := StarfieldBackdrop.new()
+	var starfield := Starfield.new()
 	starfield.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	preview_stack.add_child(starfield)
 	_preview_container = SubViewportContainer.new()
 	_preview_container.stretch = true
 	_preview_container.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_preview_container.resized.connect(_layout_preview_models)
 	preview_stack.add_child(_preview_container)
-	_profile_name = Label.new()
-	_profile_name.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_profile_name.add_theme_font_size_override("font_size", 20)
-	carousel.add_child(_profile_name)
 	_carousel_caption = Label.new()
 	_carousel_caption.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_carousel_caption.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -141,58 +124,69 @@ func _build() -> void:
 	navigation.alignment = BoxContainer.ALIGNMENT_CENTER
 	navigation.add_theme_constant_override("separation", 12)
 	carousel.add_child(navigation)
-	var previous := Button.new()
-	previous.text = "◀  PREVIOUS"
-	previous.custom_minimum_size = Vector2(140, 42)
-	previous.pressed.connect(func(): _advance_carousel(-1))
-	navigation.add_child(previous)
-	var next := Button.new()
-	next.text = "NEXT  ▶"
-	next.custom_minimum_size = Vector2(140, 42)
-	next.pressed.connect(func(): _advance_carousel(1))
-	navigation.add_child(next)
+	_previous_button = Button.new()
+	_previous_button.text = "◀  PREVIOUS"
+	_previous_button.custom_minimum_size = Vector2(132, 36)
+	_previous_button.pressed.connect(func(): _advance_carousel(-1))
+	navigation.add_child(_previous_button)
+	_next_button = Button.new()
+	_next_button.text = "NEXT  ▶"
+	_next_button.custom_minimum_size = Vector2(132, 36)
+	_next_button.pressed.connect(func(): _advance_carousel(1))
+	navigation.add_child(_next_button)
+
+	_form_margin = MarginContainer.new()
+	_form_margin.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	stack.add_child(_form_margin)
+	var form_panel := PanelContainer.new()
+	_form_margin.add_child(form_panel)
+	var profile_stack := VBoxContainer.new()
+	profile_stack.add_theme_constant_override("separation", 8)
+	form_panel.add_child(profile_stack)
 	var actions := HBoxContainer.new()
 	actions.alignment = BoxContainer.ALIGNMENT_CENTER
 	actions.add_theme_constant_override("separation", 8)
-	stack.add_child(actions)
+	profile_stack.add_child(actions)
 	var create := Button.new()
 	create.text = "CREATE"
-	create.custom_minimum_size = Vector2(160, 48)
+	create.custom_minimum_size.y = 42
+	create.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	create.pressed.connect(_choose_glb)
 	actions.add_child(create)
 	_selection_button = Button.new()
-	_selection_button.custom_minimum_size = Vector2(160, 48)
+	_selection_button.custom_minimum_size.y = 42
+	_selection_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_selection_button.toggle_mode = true
 	_selection_button.pressed.connect(_select_current)
 	actions.add_child(_selection_button)
 	_save_button = Button.new()
 	_save_button.text = "SAVE"
-	_save_button.custom_minimum_size = Vector2(160, 48)
+	_save_button.custom_minimum_size.y = 42
+	_save_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_save_button.pressed.connect(_save_current)
 	actions.add_child(_save_button)
 	var form_scroll := ScrollContainer.new()
-	form_scroll.custom_minimum_size = Vector2(0, 190)
-	form_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	form_scroll.custom_minimum_size.y = 148
 	form_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	stack.add_child(form_scroll)
-	var form_panel := PanelContainer.new()
-	form_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	form_scroll.add_child(form_panel)
+	profile_stack.add_child(form_scroll)
 	var form := VBoxContainer.new()
+	form.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	form.add_theme_constant_override("separation", 9)
-	form_panel.add_child(form)
-	var form_heading := Label.new()
-	form_heading.text = "VEHICLE PROFILE"
-	form_heading.add_theme_font_size_override("font_size", 17)
-	form.add_child(form_heading)
+	form_scroll.add_child(form)
 	_add_text_field(form, "Name", "display_name")
-	_add_number_group(form, "Dimensions (m)", [["Height", "height"], ["Width", "width"], ["Length", "length"]], "dimensions")
-	_add_number_group(form, "RCS offset (m)", [["X", "x"], ["Y", "y"], ["Z", "z"]], "rcs_offset")
-	_add_number_group(form, "TVC offset (m)", [["X", "x"], ["Y", "y"], ["Z", "z"]], "tvc_offset")
-	_add_number_group(form, "Model transform", [["Scale", "model_scale"], ["Rotation X°", "rotation_x"], ["Rotation Y°", "rotation_y"], ["Rotation Z°", "rotation_z"]], "transform")
+	_form_sections = GridContainer.new()
+	_form_sections.columns = 2
+	_form_sections.add_theme_constant_override("h_separation", 18)
+	_form_sections.add_theme_constant_override("v_separation", 10)
+	form.add_child(_form_sections)
+	_add_number_group(_form_sections, "Dimensions (m)", [["Height", "height"], ["Width", "width"], ["Length", "length"]], "dimensions")
+	_add_number_group(_form_sections, "Model transform", [["Scale", "model_scale"], ["Rotation X°", "rotation_x"], ["Rotation Y°", "rotation_y"], ["Rotation Z°", "rotation_z"]], "transform")
+	_add_number_group(_form_sections, "RCS offset (m)", [["X", "x"], ["Y", "y"], ["Z", "z"]], "rcs_offset")
+	_add_number_group(_form_sections, "TVC offset (m)", [["X", "x"], ["Y", "y"], ["Z", "z"]], "tvc_offset")
 	_status = Label.new()
 	_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_status.add_theme_color_override("font_color", Color("a9c7d9"))
-	form.add_child(_status)
+	profile_stack.add_child(_status)
 	_file_dialog = FileDialog.new()
 	_file_dialog.access = FileDialog.ACCESS_FILESYSTEM
 	_file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
@@ -205,7 +199,7 @@ func _build_preview() -> void:
 	_preview_viewport = SubViewport.new()
 	_preview_viewport.own_world_3d = true
 	_preview_viewport.transparent_bg = true
-	_preview_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_preview_viewport.render_target_update_mode = SubViewport.UPDATE_WHEN_VISIBLE
 	_preview_container.add_child(_preview_viewport)
 	var environment := WorldEnvironment.new()
 	var settings := Environment.new()
@@ -221,7 +215,9 @@ func _build_preview() -> void:
 	light.light_energy = 2.0
 	_preview_viewport.add_child(light)
 	var camera := Camera3D.new()
-	camera.look_at_from_position(Vector3(0.0, 3.0, 10.5), Vector3(0.0, 0.65, 0.0))
+	camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	camera.size = PREVIEW_HEIGHT
+	camera.look_at_from_position(Vector3(0.0, 1.0, 14.0), Vector3.ZERO)
 	camera.current = true
 	_preview_viewport.add_child(camera)
 
@@ -235,35 +231,41 @@ func _add_text_field(parent: Container, label_text: String, key: String) -> void
 	_fields[key] = field
 
 func _add_number_group(parent: Container, title: String, definitions: Array, group: String) -> void:
+	var section := VBoxContainer.new()
+	section.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	parent.add_child(section)
 	var label := Label.new()
 	label.text = title.to_upper()
-	parent.add_child(label)
+	section.add_child(label)
 	var grid := GridContainer.new()
 	grid.columns = 2
 	grid.add_theme_constant_override("h_separation", 8)
 	grid.add_theme_constant_override("v_separation", 5)
-	parent.add_child(grid)
+	section.add_child(grid)
 	for definition in definitions:
 		var name := Label.new()
 		name.text = definition[0]
 		name.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		grid.add_child(name)
 		var field := SpinBox.new()
-		field.min_value = 0.001 if definition[1] in ["height", "width", "length", "model_scale"] else -1000.0
+		field.min_value = 0.001 if definition[1] == "model_scale" else (0.0 if group == "dimensions" else -1000.0)
 		field.max_value = 1000.0
-		field.step = 0.01
+		field.step = 0.001
 		field.custom_minimum_size = Vector2(122, 30)
 		grid.add_child(field)
 		_fields["%s.%s" % [group, definition[1]]] = field
 
-func _profiles_changed() -> void:
-	_focus_selected_profile()
+func _layout_form() -> void:
+	var margin := roundi(clampf(size.x * 0.13 - 35.0, 0.0, 260.0))
+	_form_margin.add_theme_constant_override("margin_left", margin)
+	_form_margin.add_theme_constant_override("margin_right", margin)
+	_form_sections.columns = 4 if size.x - 2.0 * margin > 1260.0 else 2
 
-func _focus_selected_profile() -> void:
+func _focus_profile(id: String) -> void:
 	if vehicle_store == null or vehicle_store.profiles.is_empty():
 		return
 	for index in vehicle_store.profiles.size():
-		if vehicle_store.profiles[index].get("id", "") == vehicle_store.selected_id:
+		if vehicle_store.profiles[index]["id"] == id:
 			_carousel_index = index
 			break
 	_show_current_profile()
@@ -279,6 +281,7 @@ func _show_current_profile() -> void:
 		return
 	var profile: Dictionary = vehicle_store.profiles[_carousel_index]
 	_profile_name.text = str(profile["display_name"])
+	_profile_name.tooltip_text = _profile_name.text
 	(_fields["display_name"] as LineEdit).text = str(profile["display_name"])
 	_set_group_values("dimensions", profile.get("dimensions", {}))
 	_set_group_values("rcs_offset", profile.get("rcs_offset", {}))
@@ -288,12 +291,26 @@ func _show_current_profile() -> void:
 	(_fields["transform.rotation_x"] as SpinBox).value = float(transform.get("x", 0.0))
 	(_fields["transform.rotation_y"] as SpinBox).value = float(transform.get("y", 0.0))
 	(_fields["transform.rotation_z"] as SpinBox).value = float(transform.get("z", 0.0))
-	_selection_button.text = "SELECTED" if profile.get("id", "") == vehicle_store.selected_id else "SELECT"
-	_save_button.disabled = profile.get("id", "") == "hopper-default"
-	_save_button.tooltip_text = "The built-in profile is read-only." if _save_button.disabled else ""
 	_replace_preview(profile)
+	_update_selection_button(profile)
+	var editable: bool = profile["id"] != VehicleProfiles.DEFAULT_ID
+	_save_button.disabled = not editable or _preview_model == null
+	_save_button.tooltip_text = "The built-in profile is read-only." if not editable else ""
+	for field in _fields.values():
+		field.editable = editable
 	_update_carousel_caption()
-	_status.text = "Created %s" % Time.get_datetime_string_from_unix_time(int(profile.get("created_unix", 0))) if int(profile.get("created_unix", 0)) > 0 else "Built-in fallback vehicle"
+	if _preview_model == null:
+		_status.text = "This profile's model is unavailable."
+	elif editable:
+		_status.text = "Created %s UTC" % Time.get_datetime_string_from_unix_time(int(profile["created_unix"]), true)
+	else:
+		_status.text = "Built-in vehicle"
+
+func _update_selection_button(profile: Dictionary) -> void:
+	var selected: bool = profile["id"] == vehicle_store.selected_id
+	_selection_button.text = "SELECTED" if selected else "SELECT"
+	_selection_button.set_pressed_no_signal(selected)
+	_selection_button.disabled = _preview_model == null
 
 func _set_group_values(group: String, values: Dictionary) -> void:
 	for key in values:
@@ -310,33 +327,37 @@ func _replace_preview(profile: Dictionary) -> void:
 			_preview_viewport.remove_child(side_model)
 			side_model.queue_free()
 	_preview_side_models.clear()
-	_preview_model = vehicle_store.instantiate_model(profile) if vehicle_store != null else null
-	if _preview_model != null:
-		_preview_model.position = Vector3(0.0, 0.25, 0.0)
-		_preview_model.scale *= 2.60
-		_preview_viewport.add_child(_preview_model)
-	if vehicle_store == null or vehicle_store.profiles.size() < 2:
+	_preview_model = _add_preview(profile, PREVIEW_HEIGHT * 0.79)
+	if vehicle_store.profiles.size() < 2:
 		return
 	var profile_count: int = vehicle_store.profiles.size()
 	var previous_index := posmod(_carousel_index - 1, profile_count)
 	var next_index := posmod(_carousel_index + 1, profile_count)
-	if previous_index != _carousel_index:
-		_add_side_preview(vehicle_store.profiles[previous_index], Vector3(-6.8, 0.15, 0.45), -20.0)
-	if next_index != _carousel_index:
-		_add_side_preview(vehicle_store.profiles[next_index], Vector3(6.8, 0.15, 0.45), 20.0)
+	_preview_side_models.append(_add_preview(vehicle_store.profiles[previous_index], PREVIEW_HEIGHT * 0.51))
+	_preview_side_models.append(_add_preview(vehicle_store.profiles[next_index], PREVIEW_HEIGHT * 0.51))
+	_layout_preview_models()
 
-func _add_side_preview(profile: Dictionary, position: Vector3, yaw: float) -> void:
-	var side_model: Node3D = vehicle_store.instantiate_model(profile)
-	if side_model == null:
-		return
-	side_model.position = position
-	side_model.scale *= 1.36
-	side_model.rotation_degrees += Vector3(0.0, yaw, 0.0)
-	_preview_viewport.add_child(side_model)
-	_preview_side_models.append(side_model)
+func _add_preview(profile: Dictionary, diameter: float) -> Node3D:
+	var model: Node3D = vehicle_store.instantiate_model(profile)
+	if model == null:
+		return null
+	var pivot := VehicleGeometry.turntable(model, diameter)
+	_preview_viewport.add_child(pivot)
+	return pivot
+
+func _layout_preview_models() -> void:
+	var view_size := _preview_container.size
+	var view_width := PREVIEW_HEIGHT * view_size.x / maxf(view_size.y, 1.0)
+	for index in _preview_side_models.size():
+		var side_model := _preview_side_models[index]
+		if is_instance_valid(side_model):
+			side_model.position.x = view_width * (-0.30 if index == 0 else 0.30)
 
 func _update_carousel_caption() -> void:
-	if vehicle_store == null or vehicle_store.profiles.size() < 2:
+	var has_neighbors: bool = vehicle_store.profiles.size() > 1
+	_previous_button.disabled = not has_neighbors
+	_next_button.disabled = not has_neighbors
+	if not has_neighbors:
 		_carousel_caption.text = "Add a GLB to begin building a vehicle carousel."
 		return
 	var count: int = vehicle_store.profiles.size()
@@ -350,10 +371,10 @@ func _choose_glb() -> void:
 func _create_from_glb(path: String) -> void:
 	var profile: Dictionary = vehicle_store.create_profile_from_glb(path) if vehicle_store != null else {}
 	if profile.is_empty():
-		_status.text = "Could not create a profile from that GLB.  Keep the previous vehicle selected."
+		_status.text = "Could not import or save that self-contained GLB. Your previous selection is still active."
 		return
+	_focus_profile(profile["id"])
 	_status.text = "Created %s. Review the transform and press Save if needed." % profile["display_name"]
-	_focus_selected_profile()
 
 func _select_current() -> void:
 	if vehicle_store == null or vehicle_store.profiles.is_empty():
@@ -361,14 +382,16 @@ func _select_current() -> void:
 	var profile: Dictionary = vehicle_store.profiles[_carousel_index]
 	if vehicle_store.select_profile(str(profile["id"])):
 		_spin_boost = 1.0
-		vehicle_selected.emit(vehicle_store.get_selected_profile())
-		_show_current_profile()
+		_status.text = "Selected %s." % profile["display_name"]
+	else:
+		_status.text = "Could not select this vehicle. Check that the model and profile folder are available."
+	_update_selection_button(profile)
 
 func _save_current() -> void:
 	if vehicle_store == null or vehicle_store.profiles.is_empty():
 		return
 	var profile: Dictionary = vehicle_store.profiles[_carousel_index].duplicate(true)
-	if profile.get("id", "") == "hopper-default":
+	if profile["id"] == VehicleProfiles.DEFAULT_ID:
 		return
 	profile["display_name"] = (_fields["display_name"] as LineEdit).text.strip_edges()
 	if str(profile["display_name"]).is_empty():
@@ -380,10 +403,8 @@ func _save_current() -> void:
 	profile["model_scale"] = (_fields["transform.model_scale"] as SpinBox).value
 	profile["model_rotation"] = {"x": (_fields["transform.rotation_x"] as SpinBox).value, "y": (_fields["transform.rotation_y"] as SpinBox).value, "z": (_fields["transform.rotation_z"] as SpinBox).value}
 	if vehicle_store.save_profile(profile):
+		_show_current_profile()
 		_status.text = "Saved %s." % profile["display_name"]
-		_replace_preview(profile)
-		if profile.get("id", "") == vehicle_store.selected_id:
-			vehicle_selected.emit(profile)
 	else:
 		_status.text = "Could not save this profile; the previous saved version is unchanged."
 

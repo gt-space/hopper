@@ -8,25 +8,34 @@ signal landing_ellipse_toggled(visible: bool)
 signal monte_carlo_toggled(visible: bool)
 
 var database: Node
+var _presentation: Node
+var _ellipse_visible: bool
+var _monte_carlo_visible: bool
+var _backdrop: ColorRect
 var _save_dialog: FileDialog
 var _settings_tabs: TabContainer
 var _status: Label
 
-func configure(data_source: Node) -> void:
+func configure(data_source: Node, presentation: Node, ellipse_visible: bool, monte_carlo_visible: bool) -> void:
 	database = data_source
+	_presentation = presentation
+	_ellipse_visible = ellipse_visible
+	_monte_carlo_visible = monte_carlo_visible
 
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_build()
+	if _presentation != null:
+		_presentation.changed.connect(_apply_presentation)
+		_apply_presentation(_presentation.snapshot())
 
 func show_status(message: String) -> void:
 	_status.text = message
 
 func _build() -> void:
-	var backdrop := ColorRect.new()
-	backdrop.color = Color("071019")
-	backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	add_child(backdrop)
+	_backdrop = ColorRect.new()
+	_backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(_backdrop)
 	var margin := MarginContainer.new()
 	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	margin.add_theme_constant_override("margin_left", 28)
@@ -35,7 +44,6 @@ func _build() -> void:
 	margin.add_theme_constant_override("margin_bottom", 24)
 	add_child(margin)
 	var panel := PanelContainer.new()
-	panel.add_theme_stylebox_override("panel", _panel_style())
 	margin.add_child(panel)
 	var inner_margin := MarginContainer.new()
 	inner_margin.add_theme_constant_override("margin_left", 18)
@@ -104,12 +112,15 @@ func _add_palette_tab() -> void:
 	help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	page.add_child(help)
 	var palette := OptionButton.new()
+	palette.add_item("Choose a preset")
+	palette.set_item_disabled(0, true)
 	palette.add_item("Default")
-	palette.set_item_metadata(0, "default")
+	palette.set_item_metadata(1, "default")
 	palette.add_item("High contrast")
-	palette.set_item_metadata(1, "high_contrast")
+	palette.set_item_metadata(2, "high_contrast")
 	palette.add_item("Monochrome")
-	palette.set_item_metadata(2, "monochrome")
+	palette.set_item_metadata(3, "monochrome")
+	palette.select(0)
 	palette.item_selected.connect(func(selected: int): palette_requested.emit(str(palette.get_item_metadata(selected))))
 	page.add_child(palette)
 	_settings_tabs.add_child(page)
@@ -119,23 +130,23 @@ func _add_trajectory_tab() -> void:
 	page.name = "Trajectory Aids"
 	page.add_theme_constant_override("separation", 8)
 	var label := Label.new()
-	label.text = "Landing and uncertainty overlays"
+	label.text = "Landing and Monte Carlo overlays"
 	label.add_theme_font_size_override("font_size", 18)
 	page.add_child(label)
 	var ellipse := CheckButton.new()
-	ellipse.text = "Show landing ellipse"
-	ellipse.button_pressed = true
+	ellipse.text = "Show landing target and ellipse"
+	ellipse.button_pressed = _ellipse_visible
 	ellipse.toggled.connect(func(visible: bool): landing_ellipse_toggled.emit(visible))
 	page.add_child(ellipse)
 	var monte_carlo := CheckButton.new()
-	monte_carlo.text = "Show Monte Carlo visuals"
-	monte_carlo.button_pressed = true
+	monte_carlo.text = "Show Monte Carlo traces and unconfirmed endpoints"
+	monte_carlo.button_pressed = _monte_carlo_visible
 	monte_carlo.toggled.connect(func(visible: bool): monte_carlo_toggled.emit(visible))
 	page.add_child(monte_carlo)
 	_settings_tabs.add_child(page)
 
 func _choose_pdf_destination() -> void:
-	var filename := "%s_visualizer_report.pdf" % (database.source_label if database != null else "telemetry")
+	var filename := "%s_visualizer_report.pdf" % (str(database.source_label).validate_filename() if database != null else "telemetry")
 	_save_dialog.current_file = filename.validate_filename()
 	_save_dialog.popup_centered_ratio(0.75)
 
@@ -143,13 +154,6 @@ func _pdf_destination_selected(path: String) -> void:
 	var destination := path if path.to_lower().ends_with(".pdf") else path + ".pdf"
 	pdf_export_requested.emit(destination)
 
-func _panel_style() -> StyleBoxFlat:
-	var style := StyleBoxFlat.new()
-	style.bg_color = Color("101b25")
-	style.border_color = Color("355166")
-	style.set_border_width_all(1)
-	style.corner_radius_top_left = 8
-	style.corner_radius_top_right = 8
-	style.corner_radius_bottom_left = 8
-	style.corner_radius_bottom_right = 8
-	return style
+func _apply_presentation(colors: Dictionary) -> void:
+	_backdrop.color = (colors["ui_base"] as Color).darkened(0.68)
+	_presentation.apply_controls(self)

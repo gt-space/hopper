@@ -3,7 +3,10 @@ extends Control
 
 signal telemetry_file_selected(path: String)
 signal reference_file_selected(path: String)
-signal tcp_requested
+signal live_session_requested
+signal to_live_requested
+signal run_step_requested(amount: int)
+signal run_focus_requested(focused: bool)
 signal export_requested
 signal administration_requested
 signal main_menu_requested
@@ -12,16 +15,18 @@ signal playback_toggle_requested
 signal speed_requested(multiplier: float)
 signal loop_enabled_requested(enabled: bool)
 signal scrub_requested(index: float)
-signal landing_ellipse_toggle_requested(visible: bool)
-signal monte_carlo_toggle_requested(visible: bool)
 signal terrain_load_requested(latitude: float, longitude: float, api_key: String, area_size_km: float)
 signal terrain_reset_requested
 signal vector_toggle_requested(kind: String, enabled: bool)
 signal orbit_requested(relative_motion: Vector2)
+signal landing_setup_requested(center_ne: Vector2, semi_axes: Vector2, bearing: float)
 
 const TelemetryGraphScript = preload("res://Scripts/telemetry_graph.gd")
 const TelemetrySchema = preload("res://Scripts/telemetry_schema.gd")
+const Settings = preload("res://Scripts/presentation_settings.gd")
+const LandingSetupDialog = preload("res://Scripts/landing_setup_dialog.gd")
 const VIEW_NAMES := {0: "FLY-BY", 1: "MOUSE CAMERA", 2: "ENGINE LANDING"}
+const SPEEDS := [0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0]
 
 var database: Node
 var flight_world: Node
@@ -29,7 +34,8 @@ var hud: Label
 var status: Label
 var timeline: HSlider
 var graph_widgets: Array[Control] = []
-var popup_graph_widgets: Array[Control] = []
+var _graph_windows: Dictionary = {}
+var _popup_graphs: Dictionary = {}
 var top_bar: PanelContainer
 var top_dropdown_band: PanelContainer
 var bottom_band: PanelContainer
@@ -58,7 +64,22 @@ var _view_buttons: Dictionary = {}
 var _view_cameras: Dictionary = {}
 var _view_panes: Dictionary = {}
 var _viewports_ready := false
-var _presentation_colors: Dictionary = {"ui_base": Color("062e49"), "ui_highlight": Color("66cbed")}
+var _presentation_colors: Dictionary = Settings.DEFAULT_COLORS
+var _body_legend: Dictionary = {}
+var _bottom_groups: HBoxContainer
+var _bottom_scroll: ScrollContainer
+var _live_button: Button
+var _to_live_button: Button
+var _speed_select: OptionButton
+var _loop_toggle: CheckButton
+var _live_status: Label
+var _altitude_warning: Label
+var _altitude_alert_until := 0
+var _run_label: Label
+var _focus_button: CheckButton
+var _mc_focused := true
+var _saved_camera_modes: Array[int] = []
+var _saved_primary := 0
 
 func configure(data_source: Node, world: Node) -> void:
 	database = data_source
@@ -71,22 +92,99 @@ func _ready() -> void:
 	call_deferred("_create_viewports")
 	call_deferred("_layout_ui")
 
-func update_readout(row: PackedFloat64Array, index: int, initial_fuel: float, initial_ox: float) -> void:
+func update_readout(row: PackedFloat64Array, index: int) -> void:
 	timeline.set_value_no_signal(index)
-	var velocity := Vector3(row[TelemetrySchema.Column.VN], row[TelemetrySchema.Column.VE], row[TelemetrySchema.Column.VD]).length()
-	var mass := row[TelemetrySchema.Column.FUEL_MASS] + row[TelemetrySchema.Column.OX_MASS]
-	var twr := row[TelemetrySchema.Column.THRUST] / maxf(mass * 9.80665, 1.0)
-	hud.text = "t %.2f s  |  %d / %d\nALT %.1f m   V %.1f m/s\nTHR %.0f N   TWR %.2f" % [row[TelemetrySchema.Column.TIME], index + 1, database.rows.size(), row[TelemetrySchema.Column.UP], velocity, row[TelemetrySchema.Column.THRUST], twr]
-	for graph in graph_widgets + popup_graph_widgets:
-		if is_instance_valid(graph):
-			graph.cursor = index
-			graph.queue_redraw()
+	var col := TelemetrySchema.Column
+	var position_ok := TelemetrySchema.has_group(row, col.NORTH, 3)
+	var velocity := NAN
+	if TelemetrySchema.has_group(row, col.VN, 3):
+		velocity = Vector3(row[col.VN], row[col.VE], row[col.VD]).length()
+	hud.text = "t %.2f s  |  %d / %d\nN %s   E %s   ALT %s\nV %s   THR %s\nFUEL %s   OX %s" % [
+		row[col.TIME], index + 1, int(timeline.max_value) + 1,
+		_reading(row[col.NORTH], "m", 1) if position_ok else "—",
+		_reading(row[col.EAST], "m", 1) if position_ok else "—",
+		_reading(row[col.UP], "m", 2) if position_ok else "—",
+		_reading(velocity, "m/s", 1), _reading(row[col.THRUST], "N", 0),
+		_reading(row[col.FUEL_MASS], "kg", 1), _reading(row[col.OX_MASS], "kg", 1),
+	]
+	if not position_ok or not TelemetrySchema.has_attitude(row):
+		hud.text += "\n3D POSE UNAVAILABLE"
+	elif row[col.TOTAL_MASS] > 0.0 and is_finite(row[col.THRUST]):
+		hud.text += "\nTWR %.2f" % (row[col.THRUST] / row[col.TOTAL_MASS] / 9.80665)
+	for graph in graph_widgets + _popup_graphs.values():
+		graph.set_cursor_time(row[col.TIME])
+
+func _process(_delta: float) -> void:
+	if is_instance_valid(_altitude_warning) and _altitude_warning.visible and _altitude_alert_until > 0 and Time.get_ticks_msec() > _altitude_alert_until:
+		_altitude_warning.text = "NEGATIVE ALTITUDE"
+		_altitude_alert_until = 0
+
+func _reading(value: float, unit: String, decimals: int) -> String:
+	return "%s %s" % [String.num(value, decimals), unit] if is_finite(value) else "—"
 
 func set_sample_count(count: int) -> void:
+	# A programmatic clamp when the live window is trimmed is not operator input.
+	timeline.set_block_signals(true)
 	timeline.max_value = maxi(count - 1, 0)
+	timeline.set_block_signals(false)
 
-func show_status(message: String) -> void:
+func show_status(message: String, details: String = "") -> void:
 	status.text = message
+	status.tooltip_text = message if details.is_empty() else details
+
+func set_playback_speed(speed: float) -> void:
+	var choice := SPEEDS.find(speed)
+	if choice >= 0:
+		_speed_select.select(choice)
+
+func set_live_mode(active: bool) -> void:
+	_live_button.text = "Stop Live" if active else "Live Session"
+	_to_live_button.disabled = not active
+	_loop_toggle.disabled = active
+	_live_status.visible = active
+	if active:
+		set_run_ui(0, 0)
+
+func update_live_status(sender: String, age: float, stale: bool, following: bool, rejected: int, storage_error: String) -> void:
+	var mode := "FOLLOWING" if following else "REVIEW"
+	var freshness := "STALE" if stale else "LIVE"
+	_live_status.text = "%s · %s  %.1f s\nUDP %s · %d rejected" % [freshness, mode, age, sender, rejected]
+	if not storage_error.is_empty():
+		show_status(storage_error)
+	_live_status.add_theme_color_override("font_color", Color("ffd166") if stale or not storage_error.is_empty() else Color("8ae9c5"))
+
+## VIS-02: The alert is emitted only when the displayed vehicle enters the condition.
+func show_altitude_condition(active: bool, altitude: float) -> void:
+	_altitude_warning.visible = active
+	if active:
+		_altitude_alert_until = Time.get_ticks_msec() + 3500
+		_altitude_warning.text = "NEGATIVE ALTITUDE ALERT · %.2f m" % altitude
+
+func set_run_ui(count: int, index: int, reset_focus: bool = false) -> void:
+	var show_runs := count > 1
+	monte_carlo_panel.visible = show_runs
+	if not show_runs or reset_focus:
+		_focus_button.set_pressed_no_signal(true)
+		_set_run_focus(true)
+	if not show_runs:
+		return
+	_run_label.text = "Flight %d / %d · endpoints ≠ confirmed landings" % [index + 1, count]
+
+func _set_run_focus(focused: bool) -> void:
+	if focused == _mc_focused:
+		return
+	_mc_focused = focused
+	if focused:
+		_active_view_modes = _saved_camera_modes.duplicate()
+		_primary_view_mode = _saved_primary
+	else:
+		_saved_camera_modes = _active_view_modes.duplicate()
+		_saved_primary = _primary_view_mode
+		_active_view_modes = [1]
+		_primary_view_mode = 1
+	_update_camera_button_styles()
+	_layout_camera_panes()
+	run_focus_requested.emit(focused)
 
 func get_view_cameras() -> Dictionary:
 	return _view_cameras
@@ -108,12 +206,22 @@ func apply_presentation(colors: Dictionary) -> void:
 		var pane := _view_panes[mode] as PanelContainer
 		if pane != null:
 			pane.add_theme_stylebox_override("panel", _pane_style())
+	for graph in graph_widgets + _popup_graphs.values():
+		graph.apply_presentation(colors)
+	for key in _body_legend:
+		_body_legend[key].add_theme_color_override("font_color", colors[key])
 	_update_camera_button_styles()
+
+func close_session_ui() -> void:
+	terrain_key_field.clear()
+	for column in _graph_windows.keys():
+		_close_graph_window(column)
 
 func _build() -> void:
 	workspace = Control.new()
 	workspace.name = "CameraWorkspace"
 	workspace.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	workspace.clip_contents = true
 	add_child(workspace)
 	view_grid = Control.new()
 	view_grid.mouse_filter = Control.MOUSE_FILTER_PASS
@@ -140,7 +248,8 @@ func _build() -> void:
 	var vector_toggles := HFlowContainer.new()
 	_flow_layout(vector_toggles)
 	forces.add_child(vector_toggles)
-	for definition in [["Thrust", "thrust"], ["Velocity", "velocity"]]:
+	for definition in [["Thrust (nominal axis)", "thrust"], ["Velocity", "velocity"], ["Actuator force", "act_force"],
+		["Actuator moment", "act_moment"], ["Wind force", "wind_force"], ["Wind moment", "wind_moment"]]:
 		var toggle := CheckButton.new()
 		toggle.text = definition[0]
 		toggle.button_pressed = true
@@ -156,7 +265,11 @@ func _build() -> void:
 	_flow_layout(reference_actions)
 	reference.add_child(reference_actions)
 	_button(reference_actions, "Load reference CSV", _choose_reference)
-	_disabled_button(reference_actions, "Landing ellipse", "Landing-ellipse settings remain in the Settings page.")
+	var landing_setup := LandingSetupDialog.new()
+	add_child(landing_setup)
+	landing_setup.landing_configured.connect(func(center_ne: Vector2, axes: Vector2, bearing: float):
+		landing_setup_requested.emit(center_ne, axes, bearing))
+	_button(reference_actions, "Landing setup", func(): landing_setup.popup_centered())
 	_disabled_button(reference_actions, "Projection options", "Reference-layer controls will be added with the final settings plan.")
 	var terrain_controls := HFlowContainer.new()
 	_flow_layout(terrain_controls)
@@ -179,23 +292,55 @@ func _build() -> void:
 	reference.add_child(_label("Terrain uses only this session's coordinates and key; nothing is saved.", 10))
 
 	telemetry_panel = _panel(true)
+	telemetry_panel.reparent(workspace, false)
+	telemetry_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var telemetry_stack := _stack(telemetry_panel, "FLIGHT STATUS")
+	telemetry_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hud = _label("Awaiting telemetry", 12)
+	hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hud.autowrap_mode = TextServer.AUTOWRAP_OFF
+	hud.clip_text = true
 	hud.add_theme_color_override("font_color", Color("e9f7ff"))
+	hud.tooltip_text = "A dash indicates an unavailable reading."
 	telemetry_stack.add_child(hud)
+	_live_status = _label("", 10)
+	_live_status.autowrap_mode = TextServer.AUTOWRAP_OFF
+	_live_status.clip_text = true
+	_live_status.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_live_status.hide()
+	telemetry_stack.add_child(_live_status)
+	_altitude_warning = _label("", 11)
+	_altitude_warning.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_altitude_warning.clip_text = true
+	_altitude_warning.add_theme_color_override("font_color", Color("ffb48f"))
+	_altitude_warning.hide()
+	telemetry_stack.add_child(_altitude_warning)
 	status = _label("Demo mission loaded", 10)
+	status.mouse_filter = Control.MOUSE_FILTER_PASS
+	status.max_lines_visible = 2
+	status.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	status.add_theme_color_override("font_color", Color("a9c7d9"))
 	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	telemetry_stack.add_child(status)
 
 	bottom_band = _panel()
-	playback_panel = _panel()
+	_bottom_scroll = ScrollContainer.new()
+	bottom_band.add_child(_bottom_scroll)
+	var center := CenterContainer.new()
+	center.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	center.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_bottom_scroll.add_child(center)
+	_bottom_groups = HBoxContainer.new()
+	_bottom_groups.add_theme_constant_override("separation", 10)
+	center.add_child(_bottom_groups)
+	_bottom_groups.minimum_size_changed.connect(_layout_ui, CONNECT_DEFERRED)
+	playback_panel = _panel(false, _bottom_groups)
 	var controls := _stack(playback_panel, "PLAYBACK & DATA")
 	var sources := HFlowContainer.new()
 	_flow_layout(sources)
 	controls.add_child(sources)
 	_button(sources, "Load CSV", _choose_telemetry)
-	_button(sources, "TCP :8080", func(): tcp_requested.emit())
+	_live_button = _button(sources, "Live Session", func(): live_session_requested.emit())
 	_button(sources, "Reference", _choose_reference)
 	_button(sources, "Export CSV", func(): export_requested.emit())
 	var playback_controls := HFlowContainer.new()
@@ -204,17 +349,19 @@ func _build() -> void:
 	_button(playback_controls, "◀ Step", func(): playback_step_requested.emit(-1))
 	_button(playback_controls, "Play / Pause", func(): playback_toggle_requested.emit())
 	_button(playback_controls, "Step ▶", func(): playback_step_requested.emit(1))
-	_disabled_button(playback_controls, "To Live", "Live-session navigation will be enabled with the finalized TCP session flow.")
-	var speed_select := OptionButton.new()
+	_to_live_button = _button(playback_controls, "To Live", func(): to_live_requested.emit())
+	_to_live_button.disabled = true
+	_to_live_button.tooltip_text = "Return to the newest UDP sample and follow at 1×."
+	_speed_select = OptionButton.new()
 	for choice in ["0.25x", "0.5x", "1x real-time", "1.5x", "2x", "4x", "8x"]:
-		speed_select.add_item(choice)
-	speed_select.select(2)
-	speed_select.item_selected.connect(func(selected: int): speed_requested.emit([0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0][selected]))
-	playback_controls.add_child(speed_select)
-	var loop_toggle := CheckButton.new()
-	loop_toggle.text = "Loop (5 s)"
-	loop_toggle.toggled.connect(func(enabled: bool): loop_enabled_requested.emit(enabled))
-	playback_controls.add_child(loop_toggle)
+		_speed_select.add_item(choice)
+	_speed_select.select(2)
+	_speed_select.item_selected.connect(func(selected: int): speed_requested.emit(SPEEDS[selected]))
+	playback_controls.add_child(_speed_select)
+	_loop_toggle = CheckButton.new()
+	_loop_toggle.text = "Loop (5 s)"
+	_loop_toggle.toggled.connect(func(enabled: bool): loop_enabled_requested.emit(enabled))
+	playback_controls.add_child(_loop_toggle)
 	timeline = HSlider.new()
 	timeline.custom_minimum_size = Vector2(180.0, 20.0)
 	timeline.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -222,7 +369,7 @@ func _build() -> void:
 	timeline.value_changed.connect(func(value: float): scrub_requested.emit(value))
 	controls.add_child(timeline)
 
-	view_panel = _panel()
+	view_panel = _panel(false, _bottom_groups)
 	var camera_controls := _stack(view_panel, "VIEWPORTS")
 	var camera_buttons := HFlowContainer.new()
 	_flow_layout(camera_buttons)
@@ -234,21 +381,26 @@ func _build() -> void:
 	_disabled_button(camera_buttons, "Pop out view", "A detachable camera viewport will be connected after multi-window rendering is implemented.")
 	camera_controls.add_child(_label("Select one or more views. Drag with right mouse in Mouse Camera.", 10))
 
-	monte_carlo_panel = _panel()
+	monte_carlo_panel = _panel(false, _bottom_groups)
+	monte_carlo_panel.hide()
 	var monte_carlo := _stack(monte_carlo_panel, "MONTE CARLO")
-	monte_carlo.add_child(_label("Single-flight mode", 11))
+	_run_label = _label("", 11)
+	monte_carlo.add_child(_run_label)
 	var monte_carlo_actions := HFlowContainer.new()
 	_flow_layout(monte_carlo_actions)
 	monte_carlo.add_child(monte_carlo_actions)
-	_disabled_button(monte_carlo_actions, "◀ Flight", "Monte Carlo batch import is not available yet.")
-	_disabled_button(monte_carlo_actions, "Focus", "Flight selection will be available after Monte Carlo import is implemented.")
-	_disabled_button(monte_carlo_actions, "Flight ▶", "Monte Carlo batch import is not available yet.")
+	_button(monte_carlo_actions, "◀ Flight", func(): run_step_requested.emit(-1))
+	_focus_button = CheckButton.new()
+	_focus_button.text = "Focus"
+	_focus_button.button_pressed = true
+	_focus_button.toggled.connect(_set_run_focus)
+	monte_carlo_actions.add_child(_focus_button)
+	_button(monte_carlo_actions, "Flight ▶", func(): run_step_requested.emit(1))
 
 	graphs_tab = Button.new()
 	graphs_tab.text = "G\nR\nA\nP\nH\nS"
 	graphs_tab.tooltip_text = "Open graphs"
-	graphs_tab.add_theme_stylebox_override("normal", _nav_style(Color("0d2b3e"), Color("3b6b82")))
-	graphs_tab.add_theme_stylebox_override("hover", _nav_style(Color("174b6a"), Color("73d6ff")))
+	_apply_navigation_style(graphs_tab)
 	graphs_tab.pressed.connect(_toggle_graph_drawer)
 	add_child(graphs_tab)
 
@@ -265,6 +417,7 @@ func _build() -> void:
 	analysis_stack.add_child(tabs)
 	var graphs := ScrollContainer.new()
 	graphs.name = "Graphs"
+	graphs.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	graphs.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	tabs.add_child(graphs)
 	graph_list = VBoxContainer.new()
@@ -281,6 +434,7 @@ func _build() -> void:
 		graph_widgets.append(graph)
 	var collapsed := ScrollContainer.new()
 	collapsed.name = "Collapsed"
+	collapsed.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	collapsed.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	tabs.add_child(collapsed)
 	collapsed_graph_list = VBoxContainer.new()
@@ -288,8 +442,14 @@ func _build() -> void:
 	collapsed.add_child(collapsed_graph_list)
 	var body := VBoxContainer.new()
 	body.name = "Body Frame"
-	body.add_child(_label("CG & tank frame", 18))
-	body.add_child(_label("Cyan: CG\nGold: CP\nBlue: fuel\nGreen: oxidizer\nOrange: thrust\nGreen: velocity", 14))
+	body.add_child(_label("Vehicle overlay legend", 16))
+	for entry in [["Center of gravity", "cg"], ["Center of pressure (reported)", "cp"],
+		["Fuel (volume fill if reported; otherwise relative mass)", "propellant"], ["Oxidizer (same basis)", "oxidizer"],
+		["Thrust (nominal engine axis)", "thrust"], ["Velocity", "velocity"], ["Reported position estimate", "uncertainty"]]:
+		var legend := _label(entry[0], 14)
+		_body_legend[entry[1]] = legend
+		body.add_child(legend)
+	body.add_child(_label("Covariance ellipsoid unavailable until a confidence level and datum are confirmed.", 11))
 	tabs.add_child(body)
 
 	file_dialog = FileDialog.new()
@@ -317,7 +477,7 @@ func _create_viewports() -> void:
 		pane_content.add_child(container)
 		var viewport := SubViewport.new()
 		viewport.size = Vector2i(960, 540)
-		viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+		viewport.render_target_update_mode = SubViewport.UPDATE_WHEN_VISIBLE
 		viewport.handle_input_locally = false
 		viewport.world_3d = get_viewport().world_3d
 		container.add_child(viewport)
@@ -327,11 +487,14 @@ func _create_viewports() -> void:
 		viewport.add_child(camera)
 		var label := Label.new()
 		label.text = VIEW_NAMES[mode]
-		label.position = Vector2(9.0, 7.0)
 		label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		label.add_theme_font_size_override("font_size", 11)
 		label.add_theme_color_override("font_color", Color("e9f7ff"))
 		pane_content.add_child(label)
+		label.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
+		label.offset_right = -9.0
+		label.offset_left = -9.0 - label.get_combined_minimum_size().x
+		label.offset_top = 7.0
 		container.gui_input.connect(func(event: InputEvent): _viewport_gui_input(mode, event))
 		_view_cameras[mode] = camera
 		_view_panes[mode] = pane
@@ -339,8 +502,8 @@ func _create_viewports() -> void:
 	_layout_ui()
 
 func _viewport_gui_input(mode: int, event: InputEvent) -> void:
-	if mode == 1 and event is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
-		orbit_requested.emit((event as InputEventMouseMotion).relative)
+	if mode == 1 and event is InputEventMouseMotion and (event.button_mask & MOUSE_BUTTON_MASK_RIGHT) != 0:
+		orbit_requested.emit(event.relative)
 
 func _choose_telemetry() -> void:
 	_file_action = "telemetry"
@@ -370,25 +533,40 @@ func _file_selected(path: String) -> void:
 		reference_file_selected.emit(path)
 
 func _open_graph_window(source: Control) -> void:
+	var column: int = source.column
+	if _graph_windows.has(column):
+		_graph_windows[column].grab_focus()
+		return
 	var window := Window.new()
+	window.visible = false
 	window.title = "%s — Telemetry Graph" % source.title
 	window.size = Vector2i(900, 560)
 	window.min_size = Vector2i(520, 300)
 	window.transient = true
 	window.unresizable = false
-	get_window().gui_embed_subwindows = false
-	get_tree().current_scene.add_child(window)
+	add_child(window)
 	var graph := TelemetryGraphScript.new()
 	graph.database = database
-	graph.column = source.column
+	graph.column = column
 	graph.title = source.title
-	graph.line_color = source.line_color
-	graph.show_expand_toggle = false
+	graph.cursor_time = source.cursor_time
+	graph.show_card_controls = false
 	graph.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	window.add_child(graph)
-	popup_graph_widgets.append(graph)
-	window.close_requested.connect(func(): popup_graph_widgets.erase(graph); window.queue_free())
+	graph.apply_presentation(_presentation_colors)
+	_graph_windows[column] = window
+	_popup_graphs[column] = graph
+	window.close_requested.connect(_close_graph_window.bind(column))
 	window.popup_centered()
+
+func _close_graph_window(column: int) -> void:
+	var window := _graph_windows.get(column) as Window
+	if window == null:
+		return
+	_graph_windows.erase(column)
+	_popup_graphs.erase(column)
+	window.hide()
+	window.queue_free()
 
 func _move_graph_for_expansion(graph: Control, expanded: bool) -> void:
 	var target_list := graph_list if expanded else collapsed_graph_list
@@ -414,6 +592,8 @@ func _toggle_graph_drawer() -> void:
 	_layout_ui()
 
 func _toggle_camera(mode: int) -> void:
+	if not _mc_focused and mode != 1:
+		return
 	if mode in _active_view_modes:
 		if _active_view_modes.size() == 1:
 			return
@@ -430,14 +610,21 @@ func _update_camera_button_styles() -> void:
 	for mode in _view_buttons:
 		var button := _view_buttons[mode] as Button
 		var selected: bool = mode in _active_view_modes
-		button.add_theme_stylebox_override("normal", _camera_button_style(selected, false))
-		button.add_theme_stylebox_override("hover", _camera_button_style(selected, true))
-		button.tooltip_text = "Hide %s" % VIEW_NAMES[mode] if selected else "Show %s" % VIEW_NAMES[mode]
+		button.disabled = not _mc_focused and mode != 1
+		_set_button_style(button, "normal", _camera_button_style(selected, false))
+		_set_button_style(button, "hover", _camera_button_style(selected, true))
+		_set_button_style(button, "pressed", _camera_button_style(selected, true))
+		if button.disabled:
+			button.tooltip_text = "Enable Focus to use this camera."
+		elif selected and _active_view_modes.size() == 1:
+			button.tooltip_text = "Keep at least one camera visible."
+		else:
+			button.tooltip_text = "Hide %s" % VIEW_NAMES[mode] if selected else "Show %s" % VIEW_NAMES[mode]
 
-func _panel(translucent: bool = false) -> PanelContainer:
+func _panel(translucent: bool = false, parent: Node = null) -> PanelContainer:
 	var panel := PanelContainer.new()
 	panel.add_theme_stylebox_override("panel", _panel_style(translucent))
-	add_child(panel)
+	(parent if parent != null else self).add_child(panel)
 	return panel
 
 func _stack(panel: PanelContainer, heading: String) -> VBoxContainer:
@@ -445,6 +632,7 @@ func _stack(panel: PanelContainer, heading: String) -> VBoxContainer:
 	stack.add_theme_constant_override("separation", 6)
 	panel.add_child(stack)
 	var handle := _label(heading, 11)
+	handle.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	handle.add_theme_color_override("font_color", Color("7fb5cf"))
 	stack.add_child(handle)
 	return stack
@@ -468,11 +656,12 @@ func _camera_button(mode: int) -> Button:
 	button.pressed.connect(func(): _toggle_camera(mode))
 	return button
 
-func _button(parent: Container, text: String, action: Callable) -> void:
+func _button(parent: Container, text: String, action: Callable) -> Button:
 	var button := Button.new()
 	button.text = text
 	button.pressed.connect(action)
 	parent.add_child(button)
+	return button
 
 func _disabled_button(parent: Container, text: String, tooltip: String) -> void:
 	var button := Button.new()
@@ -503,11 +692,17 @@ func _layout_ui() -> void:
 	if size.x <= 1.0 or size.y <= 1.0:
 		return
 	var margin := clampf(minf(size.x, size.y) * 0.012, 8.0, 16.0)
-	var compact := size.y < 800.0
 	var navigation_height := 46.0
-	var dropdown_height := 172.0 if reference_panel.visible else (106.0 if force_panel.visible else 0.0)
+	var dropdown_height := 172.0 if reference_panel.visible else (152.0 if force_panel.visible else 0.0)
 	var top_height := navigation_height + dropdown_height
-	var bottom_height := clampf(size.y * (0.245 if compact else 0.215), 152.0, 220.0)
+	playback_panel.custom_minimum_size.x = clampf(size.x * 0.31, 360.0, 500.0)
+	view_panel.custom_minimum_size.x = clampf(size.x * 0.23, 280.0, 390.0)
+	monte_carlo_panel.custom_minimum_size.x = 235.0
+	var group_size := _bottom_groups.get_combined_minimum_size()
+	var scrollbar_space := 16.0 if group_size.x > size.x - 20.0 else 0.0
+	var desired_height := group_size.y + 16.0 + scrollbar_space
+	var bottom_height := clampf(desired_height, 124.0, minf(200.0, maxf(124.0, size.y * 0.31)))
+	_bottom_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO if desired_height > bottom_height else ScrollContainer.SCROLL_MODE_DISABLED
 	_layout_panel(top_bar, Vector2.ZERO, Vector2(size.x, navigation_height))
 	top_dropdown_band.visible = dropdown_height > 0.0
 	if top_dropdown_band.visible:
@@ -515,19 +710,9 @@ func _layout_ui() -> void:
 	if force_panel.visible:
 		_layout_panel(force_panel, Vector2(margin, navigation_height), Vector2(minf(400.0, size.x - margin * 2.0), dropdown_height))
 	if reference_panel.visible:
-		_layout_panel(reference_panel, Vector2(margin + 104.0, navigation_height), Vector2(minf(630.0, size.x - margin * 2.0), dropdown_height))
+		_layout_panel(reference_panel, Vector2(margin + 104.0, navigation_height), Vector2(minf(630.0, size.x - margin * 2.0 - 104.0), dropdown_height))
 	var bottom_y := size.y - bottom_height
 	_layout_panel(bottom_band, Vector2(0.0, bottom_y), Vector2(size.x, bottom_height))
-	var playback_width := clampf(size.x * 0.31, 360.0, 500.0)
-	var view_width := clampf(size.x * 0.23, 300.0, 400.0)
-	var monte_width := clampf(size.x * 0.18, 235.0, 300.0)
-	var controls_gap := 10.0
-	var controls_width := playback_width + view_width + monte_width + controls_gap * 2.0
-	var controls_left := maxf(0.0, (size.x - controls_width) * 0.5)
-	_layout_panel(playback_panel, Vector2(controls_left, bottom_y), Vector2(playback_width, bottom_height))
-	_layout_panel(view_panel, Vector2(controls_left + playback_width + controls_gap, bottom_y), Vector2(view_width, bottom_height))
-	_layout_panel(monte_carlo_panel, Vector2(controls_left + playback_width + view_width + controls_gap * 2.0, bottom_y), Vector2(monte_width, bottom_height))
-
 	var workspace_top := top_height + margin
 	var workspace_height := maxf(80.0, bottom_y - workspace_top - margin)
 	var drawer_width := clampf(size.x * 0.29, 315.0, 470.0)
@@ -536,17 +721,12 @@ func _layout_ui() -> void:
 	workspace.position = Vector2(margin, workspace_top)
 	workspace.size = Vector2(maxf(140.0, workspace_right - margin), workspace_height)
 	view_grid.size = workspace.size
-	_layout_panel(telemetry_panel, workspace.position + Vector2(10.0, 10.0), Vector2(minf(248.0, workspace.size.x - 20.0), 88.0))
+	_layout_panel(telemetry_panel, Vector2(10.0, 10.0), Vector2(minf(265.0, workspace.size.x - 20.0), 114.0))
 	if _graphs_open:
 		_layout_panel(graphs_panel, Vector2(size.x - drawer_width, workspace_top), Vector2(drawer_width, workspace_height))
 	else:
 		graphs_tab.position = Vector2(size.x - tab_width, workspace_top)
 		graphs_tab.size = Vector2(tab_width, workspace_height)
-	graph_list.custom_minimum_size.x = maxf(250.0, graphs_panel.size.x - 30.0)
-	collapsed_graph_list.custom_minimum_size.x = maxf(250.0, graphs_panel.size.x - 30.0)
-	for graph in graph_widgets:
-		graph.set_card_width(graphs_panel.size.x - 30.0)
-	_update_camera_button_styles()
 	_layout_camera_panes()
 
 func _layout_camera_panes() -> void:
@@ -584,9 +764,9 @@ func _layout_panel(panel: Control, panel_position: Vector2, panel_size: Vector2)
 
 func _panel_style(translucent: bool = false) -> StyleBoxFlat:
 	var style := StyleBoxFlat.new()
-	var base: Color = _presentation_colors.get("ui_base", Color("062e49"))
-	var highlight: Color = _presentation_colors.get("ui_highlight", Color("66cbed"))
-	style.bg_color = Color(base.darkened(0.54), 0.79) if translucent else Color(base.darkened(0.57), 0.96)
+	var base: Color = _presentation_colors["ui_base"]
+	var highlight: Color = _presentation_colors["ui_highlight"]
+	style.bg_color = Color(base.darkened(0.54), 0.68) if translucent else Color(base.darkened(0.57), 0.96)
 	style.border_color = highlight.darkened(0.48)
 	style.set_border_width_all(1)
 	style.corner_radius_top_left = 7
@@ -602,7 +782,7 @@ func _panel_style(translucent: bool = false) -> StyleBoxFlat:
 func _pane_style() -> StyleBoxFlat:
 	var style := StyleBoxFlat.new()
 	style.bg_color = Color("02070c")
-	style.border_color = (_presentation_colors.get("ui_highlight", Color("66cbed")) as Color).darkened(0.32)
+	style.border_color = (_presentation_colors["ui_highlight"] as Color).darkened(0.32)
 	style.set_border_width_all(1)
 	style.corner_radius_top_left = 4
 	style.corner_radius_top_right = 4
@@ -622,8 +802,8 @@ func _nav_style(fill: Color, border: Color) -> StyleBoxFlat:
 	return style
 
 func _camera_button_style(selected: bool, hover: bool) -> StyleBoxFlat:
-	var base: Color = _presentation_colors.get("ui_base", Color("062e49"))
-	var highlight: Color = _presentation_colors.get("ui_highlight", Color("66cbed"))
+	var base: Color = _presentation_colors["ui_base"]
+	var highlight: Color = _presentation_colors["ui_highlight"]
 	var fill := base.lightened(0.10) if selected else base.darkened(0.18)
 	var border := highlight.lightened(0.12) if selected else highlight.darkened(0.48)
 	if hover:
@@ -631,8 +811,14 @@ func _camera_button_style(selected: bool, hover: bool) -> StyleBoxFlat:
 	return _nav_style(fill, border)
 
 func _apply_navigation_style(button: Button) -> void:
-	var base: Color = _presentation_colors.get("ui_base", Color("062e49"))
-	var highlight: Color = _presentation_colors.get("ui_highlight", Color("66cbed"))
-	button.add_theme_stylebox_override("normal", _nav_style(base.darkened(0.18), highlight.darkened(0.48)))
-	button.add_theme_stylebox_override("hover", _nav_style(base.lightened(0.12), highlight.lightened(0.08)))
+	var base: Color = _presentation_colors["ui_base"]
+	var highlight: Color = _presentation_colors["ui_highlight"]
+	_set_button_style(button, "normal", _nav_style(base.darkened(0.18), highlight.darkened(0.48)))
+	_set_button_style(button, "hover", _nav_style(base.lightened(0.12), highlight.lightened(0.08)))
+	_set_button_style(button, "pressed", _nav_style(base.lightened(0.12), highlight))
 	button.add_theme_stylebox_override("disabled", _nav_style(base.darkened(0.42), base.darkened(0.18)))
+
+func _set_button_style(button: Button, state: String, style: StyleBoxFlat) -> void:
+	button.add_theme_stylebox_override(state, style)
+	var text_style := "font_color" if state == "normal" else "font_%s_color" % state
+	button.add_theme_color_override(text_style, Settings.text_on(style.bg_color))

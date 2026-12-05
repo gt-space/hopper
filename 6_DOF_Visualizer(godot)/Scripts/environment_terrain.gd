@@ -5,8 +5,8 @@ signal status_changed(message: String)
 signal ground_origin_changed(height: float)
 
 const GRASS_TEXTURE = preload("res://Assets/Environment/stylized_grassland_tile.png")
+const TerrainGrid = preload("res://Scripts/terrain_grid.gd")
 const DEFAULT_RANGE_SIZE := 300.0
-const MAX_GRID_SAMPLES := 96
 const MIN_LIVE_RANGE_KM := 1.0
 const MAX_LIVE_RANGE_KM := 5.0
 
@@ -14,35 +14,26 @@ var _environment_root: Node3D
 var _http_request: HTTPRequest
 var _request_in_flight := false
 var _pending_range_size := DEFAULT_RANGE_SIZE
+var _pending_launch := Vector2.ZERO
 var _active_columns := 0
 var _active_rows := 0
 var _active_heights := PackedFloat32Array()
-var _active_range_size := DEFAULT_RANGE_SIZE
+var _active_bounds := Rect2()
+var _ground_translucent := false
+var _ground_surfaces: Array[StandardMaterial3D] = []
 
 func _ready() -> void:
 	_http_request = HTTPRequest.new()
 	_http_request.timeout = 25.0
+	_http_request.use_threads = true
+	_http_request.body_size_limit = 8 * 1024 * 1024
 	add_child(_http_request)
 	_http_request.request_completed.connect(_on_terrain_request_completed)
 	build_test_range()
 
 func build_test_range(announce_ready: bool = true) -> void:
-	_reset_environment_root()
-	var heights := PackedFloat32Array()
-	var samples := 49
-	for row in samples:
-		for column in samples:
-			var x := lerpf(-DEFAULT_RANGE_SIZE * 0.5, DEFAULT_RANGE_SIZE * 0.5, float(column) / float(samples - 1))
-			var z := lerpf(-DEFAULT_RANGE_SIZE * 0.5, DEFAULT_RANGE_SIZE * 0.5, float(row) / float(samples - 1))
-			heights.append(_test_range_height(x, z))
-	_set_active_terrain(samples, samples, heights, DEFAULT_RANGE_SIZE)
-	_build_terrain_mesh(samples, samples, heights, DEFAULT_RANGE_SIZE, "TestRangeTerrain")
-	_build_launch_pad()
-	_build_range_grid()
-	_build_range_markers()
-	_build_perimeter_props()
-	_build_cloud_layer()
-	ground_origin_changed.emit(_terrain_height_at(0.0, 0.0))
+	var bounds := Rect2(-DEFAULT_RANGE_SIZE * 0.5, -DEFAULT_RANGE_SIZE * 0.5, DEFAULT_RANGE_SIZE, DEFAULT_RANGE_SIZE)
+	_install_terrain(2, 2, PackedFloat32Array([0.0, 0.0, 0.0, 0.0]), bounds, false)
 	if announce_ready:
 		status_changed.emit("Stylized test range ready.")
 
@@ -53,14 +44,16 @@ func request_live_terrain(latitude: float, longitude: float, api_key: String, ar
 	if api_key.strip_edges().is_empty():
 		status_changed.emit("Enter an OpenTopography API key to load terrain.")
 		return
-	if latitude < -90.0 or latitude > 90.0 or longitude < -180.0 or longitude > 180.0:
+	if not is_finite(latitude) or not is_finite(longitude) or not is_finite(area_size_km) or absf(latitude) >= 90.0 or absf(longitude) > 180.0:
 		status_changed.emit("Terrain coordinates are outside the valid latitude/longitude range.")
 		return
 	var range_size := clampf(area_size_km, MIN_LIVE_RANGE_KM, MAX_LIVE_RANGE_KM) * 1000.0
-	var half_span_lat := (range_size * 0.5) / 111320.0
-	var longitude_scale := maxf(cos(deg_to_rad(latitude)), 0.01)
-	var half_span_lon := (range_size * 0.5) / (111320.0 * longitude_scale)
-	var url := "https://portal.opentopography.org/API/globaldem?demtype=COP30&south=%.8f&north=%.8f&west=%.8f&east=%.8f&outputFormat=AAIGrid&API_Key=%s" % [latitude - half_span_lat, latitude + half_span_lat, longitude - half_span_lon, longitude + half_span_lon, api_key.uri_encode()]
+	var half_span := Vector2.ONE * (range_size * 0.5) / TerrainGrid.meters_per_degree(latitude)
+	if absf(latitude) + half_span.y > 90.0 or absf(longitude) + half_span.x > 180.0:
+		status_changed.emit("Choose a terrain area that stays inside the poles and the 180° meridian.")
+		return
+	var url := "https://portal.opentopography.org/API/globaldem?demtype=COP30&south=%.8f&north=%.8f&west=%.8f&east=%.8f&outputFormat=AAIGrid&API_Key=%s" % [latitude - half_span.y, latitude + half_span.y, longitude - half_span.x, longitude + half_span.x, api_key.strip_edges().uri_encode()]
+	_pending_launch = Vector2(longitude, latitude)
 	_pending_range_size = range_size
 	_request_in_flight = true
 	var request_error := _http_request.request(url)
@@ -78,98 +71,63 @@ func restore_default() -> void:
 	build_test_range()
 
 func _on_terrain_request_completed(result: int, response_code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
+	if not _request_in_flight:
+		return
 	_request_in_flight = false
 	if result != HTTPRequest.RESULT_SUCCESS or response_code != 200:
 		build_test_range(false)
 		var reason := "HTTP %d" % response_code if response_code > 0 else "network result %d" % result
 		status_changed.emit("Terrain download was unavailable (%s); restored the test range." % reason)
 		return
-	var parsed := _parse_arc_ascii_grid(body.get_string_from_utf8())
+	var parsed := TerrainGrid.parse_ascii(body.get_string_from_utf8(), _pending_launch)
 	if parsed.is_empty():
 		build_test_range(false)
-		status_changed.emit("Terrain data could not be read; restored the test range.")
+		status_changed.emit("Terrain grid is incomplete or unreadable. Restored the test range.")
 		return
-	_reset_environment_root()
-	_set_active_terrain(parsed["columns"], parsed["rows"], parsed["heights"], _pending_range_size)
-	_build_terrain_mesh(parsed["columns"], parsed["rows"], parsed["heights"], _pending_range_size, "LiveTerrain")
-	_build_launch_pad()
-	_build_range_grid()
-	_build_range_markers()
-	_build_cloud_layer()
-	ground_origin_changed.emit(_terrain_height_at(0.0, 0.0))
+	_install_terrain(parsed["columns"], parsed["rows"], parsed["heights"], parsed["bounds"], true)
 	status_changed.emit("Loaded %.0f × %.0f km OpenTopography terrain." % [_pending_range_size / 1000.0, _pending_range_size / 1000.0])
 
-func _parse_arc_ascii_grid(text: String) -> Dictionary:
-	var lines := text.split("\n", false)
-	if lines.size() < 7:
-		return {}
-	var header := {}
-	for index in 6:
-		var tokens := lines[index].strip_edges().split(" ", false)
-		if tokens.size() < 2:
-			return {}
-		header[tokens[0].to_lower()] = tokens[tokens.size() - 1].to_float()
-	var source_columns := int(header.get("ncols", 0.0))
-	var source_rows := int(header.get("nrows", 0.0))
-	if source_columns < 2 or source_rows < 2:
-		return {}
-	var no_data: float = float(header.get("nodata_value", -9999.0))
-	var values := PackedFloat32Array()
-	for index in range(6, lines.size()):
-		for token in lines[index].strip_edges().replace("\t", " ").split(" ", false):
-			if token.is_valid_float():
-				values.append(token.to_float())
-	# Some Global DEM responses advertise one more row than their AAIGrid body
-	# contains.  Use only complete received rows rather than rejecting a valid
-	# terrain request because of that harmless header mismatch.
-	var received_rows := values.size() / source_columns
-	if received_rows < 2:
-		return {}
-	source_rows = mini(source_rows, received_rows)
-	var stride := maxi(1, ceili(float(maxi(source_columns, source_rows)) / float(MAX_GRID_SAMPLES)))
-	var columns := maxi(2, ceili(float(source_columns - 1) / float(stride)) + 1)
-	var rows := maxi(2, ceili(float(source_rows - 1) / float(stride)) + 1)
-	var center_row := source_rows / 2
-	var center_column := source_columns / 2
-	var center_value := values[center_row * source_columns + center_column]
-	if is_equal_approx(center_value, no_data):
-		return {}
-	var heights := PackedFloat32Array()
-	for row in rows:
-		var source_row := mini(row * stride, source_rows - 1)
-		for column in columns:
-			var source_column := mini(column * stride, source_columns - 1)
-			var value := values[source_row * source_columns + source_column]
-			# Preserve the DEM's physical vertical scale: one Godot unit is one meter.
-			# Heights are still relative to the launch-point sample, not sea level.
-			heights.append(0.0 if is_equal_approx(value, no_data) else value - center_value)
-	return {"columns": columns, "rows": rows, "heights": heights}
+func _install_terrain(columns: int, rows: int, heights: PackedFloat32Array, bounds: Rect2, live: bool) -> void:
+	_reset_environment_root()
+	_active_columns = columns
+	_active_rows = rows
+	_active_heights = heights
+	_active_bounds = bounds
+	_build_terrain_mesh("LiveTerrain" if live else "TestRangeTerrain")
+	_build_launch_pad()
+	_build_range_grid(50 if live else 25)
+	_build_range_markers()
+	if not live:
+		_build_perimeter_props()
+	_build_cloud_layer()
+	set_ground_translucent(_ground_translucent)
+	ground_origin_changed.emit(_terrain_height_at(0.0, 0.0))
 
 func _reset_environment_root() -> void:
+	_ground_surfaces.clear()
 	if is_instance_valid(_environment_root):
 		_environment_root.free()
 	_environment_root = Node3D.new()
 	_environment_root.name = "EnvironmentTerrain"
 	add_child(_environment_root)
 
-func _set_active_terrain(columns: int, rows: int, heights: PackedFloat32Array, range_size: float) -> void:
-	_active_columns = columns
-	_active_rows = rows
-	_active_heights = heights
-	_active_range_size = range_size
-
-func _build_terrain_mesh(columns: int, rows: int, heights: PackedFloat32Array, range_size: float, node_name: String) -> void:
+func _build_terrain_mesh(node_name: String) -> void:
+	var columns := _active_columns
+	var rows := _active_rows
+	var heights := _active_heights
 	var vertices := PackedVector3Array()
 	var normals := PackedVector3Array()
 	var uvs := PackedVector2Array()
 	var indices := PackedInt32Array()
-	var step_x := range_size / float(columns - 1)
-	var step_z := range_size / float(rows - 1)
+	var step_x := _active_bounds.size.x / float(columns - 1)
+	var step_z := _active_bounds.size.y / float(rows - 1)
 	for row in rows:
 		for column in columns:
 			var index := row * columns + column
-			vertices.append(Vector3(-range_size * 0.5 + float(column) * step_x, heights[index], -range_size * 0.5 + float(row) * step_z))
-			uvs.append(Vector2(float(column) / float(columns - 1), float(row) / float(rows - 1)))
+			var x := _active_bounds.position.x + column * step_x
+			var z := _active_bounds.position.y + row * step_z
+			vertices.append(Vector3(x, heights[index], z))
+			uvs.append(Vector2(x, z) / 18.0)
 			var left := heights[row * columns + maxi(column - 1, 0)]
 			var right := heights[row * columns + mini(column + 1, columns - 1)]
 			var north := heights[maxi(row - 1, 0) * columns + column]
@@ -181,7 +139,8 @@ func _build_terrain_mesh(columns: int, rows: int, heights: PackedFloat32Array, r
 			var top_right := top_left + 1
 			var bottom_left := (row + 1) * columns + column
 			var bottom_right := bottom_left + 1
-			indices.append_array(PackedInt32Array([top_left, bottom_left, top_right, top_right, bottom_left, bottom_right]))
+			# Godot uses clockwise front faces. The surface must face upward.
+			indices.append_array(PackedInt32Array([top_left, top_right, bottom_left, top_right, bottom_right, bottom_left]))
 	var arrays := []
 	arrays.resize(ArrayMesh.ARRAY_MAX)
 	arrays[ArrayMesh.ARRAY_VERTEX] = vertices
@@ -193,15 +152,15 @@ func _build_terrain_mesh(columns: int, rows: int, heights: PackedFloat32Array, r
 	var terrain := MeshInstance3D.new()
 	terrain.name = node_name
 	terrain.mesh = mesh
-	terrain.material_override = _terrain_material(range_size / 18.0)
+	terrain.material_override = _terrain_material()
+	_ground_surfaces.append(terrain.material_override)
 	_environment_root.add_child(terrain)
 
-func _terrain_material(repetitions: float) -> StandardMaterial3D:
+func _terrain_material() -> StandardMaterial3D:
 	var material := StandardMaterial3D.new()
 	material.albedo_texture = GRASS_TEXTURE
 	material.roughness = 0.82
-	material.uv1_scale = Vector3(repetitions, repetitions, 1.0)
-	material.albedo_color = Color.WHITE
+	material.albedo_color = Color("b7cba3")
 	return material
 
 func _build_launch_pad() -> void:
@@ -214,6 +173,7 @@ func _build_launch_pad() -> void:
 	pad.mesh = mesh
 	pad.position.y = _terrain_height_at(0.0, 0.0) + 0.07
 	pad.material_override = _solid_material(Color("728479"))
+	_ground_surfaces.append(pad.material_override)
 	_environment_root.add_child(pad)
 	var ring := MeshInstance3D.new()
 	var ring_mesh := TorusMesh.new()
@@ -224,30 +184,56 @@ func _build_launch_pad() -> void:
 	ring.material_override = _solid_material(Color("f0c35b"), true)
 	_environment_root.add_child(ring)
 
-func _build_range_grid() -> void:
+## VIS-02: Fade only the surface and pad; keep the grid, markers, and props legible.
+func set_ground_translucent(active: bool) -> void:
+	_ground_translucent = active
+	for material in _ground_surfaces:
+		material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA if active else BaseMaterial3D.TRANSPARENCY_DISABLED
+		var color := material.albedo_color
+		color.a = 0.36 if active else 1.0
+		material.albedo_color = color
+
+func _build_range_grid(spacing: int) -> void:
 	var grid := ImmediateMesh.new()
 	grid.surface_begin(Mesh.PRIMITIVE_LINES)
-	var half_range := int(_active_range_size * 0.5)
-	var major_spacing := 25 if is_equal_approx(_active_range_size, DEFAULT_RANGE_SIZE) else 50
-	# A closer sample spacing keeps the rendered line locked to steep DEM facets
-	# after switching to a true 1:1 vertical scale.
-	var line_sample_spacing := 10 if is_equal_approx(_active_range_size, DEFAULT_RANGE_SIZE) else 5
-	for coordinate in range(-half_range, half_range + 1, major_spacing):
-		for segment in range(-half_range, half_range, line_sample_spacing):
-			var x0 := float(segment)
-			var x1 := float(segment + line_sample_spacing)
-			var z0 := float(segment)
-			var z1 := float(segment + line_sample_spacing)
-			grid.surface_add_vertex(Vector3(float(coordinate), _terrain_height_at(float(coordinate), z0) + 0.12, z0))
-			grid.surface_add_vertex(Vector3(float(coordinate), _terrain_height_at(float(coordinate), z1) + 0.12, z1))
-			grid.surface_add_vertex(Vector3(x0, _terrain_height_at(x0, float(coordinate)) + 0.12, float(coordinate)))
-			grid.surface_add_vertex(Vector3(x1, _terrain_height_at(x1, float(coordinate)) + 0.12, float(coordinate)))
+	for x in range(ceili(_active_bounds.position.x / spacing) * spacing, floori(_active_bounds.end.x) + 1, spacing):
+		_append_grid_line(grid, x, false)
+	for z in range(ceili(_active_bounds.position.y / spacing) * spacing, floori(_active_bounds.end.y) + 1, spacing):
+		_append_grid_line(grid, z, true)
 	grid.surface_end()
 	var grid_instance := MeshInstance3D.new()
 	grid_instance.name = "RangeGrid"
 	grid_instance.mesh = grid
 	grid_instance.material_override = _solid_material(Color("dae5c5"), true, 0.34)
 	_environment_root.add_child(grid_instance)
+
+func _append_grid_line(grid: ImmediateMesh, coordinate: float, along_x: bool) -> void:
+	var start := _active_bounds.position.x if along_x else _active_bounds.position.y
+	var length := _active_bounds.size.x if along_x else _active_bounds.size.y
+	var cells := (_active_columns if along_x else _active_rows) - 1
+	var step := length / cells
+	var fixed_start := _active_bounds.position.y if along_x else _active_bounds.position.x
+	var fixed_size := _active_bounds.size.y if along_x else _active_bounds.size.x
+	var fixed_cells := (_active_rows if along_x else _active_columns) - 1
+	var offset := fposmod((coordinate - fixed_start) / fixed_size * fixed_cells, 1.0)
+	var previous := _grid_point(coordinate, start, along_x)
+	for cell in cells:
+		# Split each line at every tile edge and at the diagonal inside the tile.
+		# The resulting segments lie on one triangle each, even on steep slopes.
+		if offset > 0.00001 and offset < 0.99999:
+			var diagonal := _grid_point(coordinate, start + (cell + 1.0 - offset) * step, along_x)
+			grid.surface_add_vertex(previous)
+			grid.surface_add_vertex(diagonal)
+			previous = diagonal
+		var finish := _grid_point(coordinate, start + (cell + 1.0) * step, along_x)
+		grid.surface_add_vertex(previous)
+		grid.surface_add_vertex(finish)
+		previous = finish
+
+func _grid_point(coordinate: float, position: float, along_x: bool) -> Vector3:
+	var x := position if along_x else coordinate
+	var z := coordinate if along_x else position
+	return Vector3(x, _terrain_height_at(x, z) + 0.12, z)
 
 func _build_range_markers() -> void:
 	var marker_material := _solid_material(Color("f5bf3f"), true)
@@ -258,8 +244,8 @@ func _build_range_markers() -> void:
 	var marker_directions := [
 		{"direction": Vector3.RIGHT, "cardinal": "E"},
 		{"direction": Vector3.LEFT, "cardinal": "W"},
-		{"direction": Vector3.FORWARD, "cardinal": "S"},
-		{"direction": Vector3.BACK, "cardinal": "N"},
+		{"direction": Vector3.FORWARD, "cardinal": "N"},
+		{"direction": Vector3.BACK, "cardinal": "S"},
 	]
 	for distance in [50.0, 100.0]:
 		for marker_info in marker_directions:
@@ -333,7 +319,7 @@ func _build_perimeter_props() -> void:
 func _build_cloud_layer() -> void:
 	var clouds := Node3D.new()
 	clouds.name = "CloudLayer100m"
-	clouds.position.y = 100.0
+	clouds.position.y = _terrain_height_at(0.0, 0.0) + 100.0
 	_environment_root.add_child(clouds)
 	var puff_mesh := SphereMesh.new()
 	puff_mesh.radius = 1.0
@@ -357,31 +343,11 @@ func _build_cloud_layer() -> void:
 func _terrain_height_at(x: float, z: float) -> float:
 	if _active_columns < 2 or _active_rows < 2 or _active_heights.is_empty():
 		return 0.0
-	var normalized_x := clampf((x + _active_range_size * 0.5) / _active_range_size, 0.0, 1.0) * float(_active_columns - 1)
-	var normalized_z := clampf((z + _active_range_size * 0.5) / _active_range_size, 0.0, 1.0) * float(_active_rows - 1)
-	var left := int(floor(normalized_x))
-	var top := int(floor(normalized_z))
-	var right := mini(left + 1, _active_columns - 1)
-	var bottom := mini(top + 1, _active_rows - 1)
-	var blend_x := normalized_x - float(left)
-	var blend_z := normalized_z - float(top)
-	var top_left := _active_heights[top * _active_columns + left]
-	var top_right := _active_heights[top * _active_columns + right]
-	var bottom_left := _active_heights[bottom * _active_columns + left]
-	var bottom_right := _active_heights[bottom * _active_columns + right]
-	# Match the exact two-triangle winding used in _build_terrain_mesh().  A
-	# bilinear sample does not lie on a triangulated mesh except at its vertices.
-	if blend_x + blend_z <= 1.0:
-		return top_left + blend_x * (top_right - top_left) + blend_z * (bottom_left - top_left)
-	return bottom_right + (1.0 - blend_z) * (top_right - bottom_right) + (1.0 - blend_x) * (bottom_left - bottom_right)
+	var cell := (Vector2(x, z) - _active_bounds.position) / _active_bounds.size * Vector2(_active_columns - 1, _active_rows - 1)
+	return TerrainGrid.height_at(_active_heights, _active_columns, _active_rows, cell)
 
 func get_surface_height_at(x: float, z: float) -> float:
 	return _terrain_height_at(x, z)
-
-func _test_range_height(x: float, z: float) -> float:
-	# The offline range is intentionally level so the launch pad, reference grid,
-	# and telemetry origin all read as a single, unambiguous ground plane.
-	return 0.0
 
 func _solid_material(color: Color, unshaded: bool = false, alpha: float = 1.0) -> StandardMaterial3D:
 	var material := StandardMaterial3D.new()
