@@ -16,7 +16,7 @@
 % Outputs:
 %   dist_meas: measured distances with noise (m) (4x1)
 %   covariance: variance of each beam for the filter to use (4x1)
-%   validity: one logical flag, true if at least one beam has a return
+%   validity: one logical flag for each beam if the reading is valid (4x1)
 % 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 function [dist_meas, covariance, validity] = lidar_model_base(dist_true, measurementNoise) %#ok<INUSD>
@@ -50,7 +50,7 @@ function [dist_meas, covariance, validity] = lidar_model_base(dist_true, measure
     %period on top of the last measured distance. Thus only goes up to 4, 5
     %for the brick and wall measurements respectively.
     beamValid = isfinite(d) & d >= 0.2 & d <= targets(end) + 1;
-    validity = any(beamValid);
+    validity = beamValid;
     % A zero configured noise level requests the true range for that distance band.
     params = nav_sensor_params();
     noiseOff = (d <= 3 & params.lidar.noise_std_1 == 0) | ...
